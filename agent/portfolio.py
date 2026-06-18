@@ -2,15 +2,18 @@ import json
 import logging
 import os
 from datetime import datetime
-
 import pytz
+
+from config import NIFTY50_BUDGET, SMALLCAP50_BUDGET, DRY_RUN
+from constants import NIFTY50_SYMBOLS, NIFTY_SMALLCAP_50_SYMBOLS
+from agent.google_sheets import GoogleSheetsClient
 
 logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
 
 
 class PoolPortfolio:
-    """Manages a single capital pool (e.g. nifty50 or smallcap50)."""
+    """Manages a single capital pool using live broker-calculated data or mock targets."""
 
     def __init__(
         self,
@@ -39,13 +42,24 @@ class PoolPortfolio:
             )
 
         self.capital_remaining = round(self.capital_remaining - amount_invested, 2)
-        self.holdings.append({
-            "symbol": symbol,
-            "quantity": quantity,
-            "buy_price": round(buy_price, 2),
-            "buy_date": datetime.now(IST).strftime("%Y-%m-%d"),
-            "amount_invested": amount_invested,
-        })
+        
+        # Check if the stock is already in holdings to prevent duplicates
+        existing = self._find_holding(symbol)
+        if existing:
+            total_qty = existing["quantity"] + quantity
+            total_cost = existing["amount_invested"] + amount_invested
+            existing["quantity"] = total_qty
+            existing["buy_price"] = round(total_cost / total_qty, 2)
+            existing["amount_invested"] = round(total_cost, 2)
+        else:
+            self.holdings.append({
+                "symbol": symbol,
+                "quantity": quantity,
+                "buy_price": round(buy_price, 2),
+                "buy_date": datetime.now(IST).strftime("%Y-%m-%d"),
+                "amount_invested": amount_invested,
+            })
+            
         logger.info(
             f"[{self.pool_name}] BUY recorded: {symbol} x{quantity} @ ₹{buy_price:.2f} | "
             f"Invested=₹{amount_invested:.2f} | Capital remaining=₹{self.capital_remaining:.2f}"
@@ -59,7 +73,7 @@ class PoolPortfolio:
         sell_proceeds = round(holding["quantity"] * sell_price, 2)
 
         if pnl >= 0:
-            self.capital_remaining = round(self.capital_remaining + holding["amount_invested"], 2)
+            self.capital_remaining = round(self.capital_remaining + holding["amount_invested"] + pnl, 2)
             self.profit_booked = round(self.profit_booked + pnl, 2)
         else:
             self.capital_remaining = round(self.capital_remaining + sell_proceeds, 2)
@@ -87,12 +101,10 @@ class PoolPortfolio:
         }
 
 
-from agent.google_sheets import GoogleSheetsClient
-
 class Portfolio:
     """
-    Top-level portfolio with two pools: nifty50 and smallcap50.
-    Persisted as a single JSON file or Google Sheet.
+    Top-level portfolio with two pools mapped directly from Zerodha Kite Live Holdings
+    with an automated mock fallback for DRY_RUN configurations.
     """
 
     STATE_FILE = "state/portfolio_state.json"
@@ -108,64 +120,150 @@ class Portfolio:
 
     @classmethod
     def load(cls, sheets_client: GoogleSheetsClient = None) -> "Portfolio":
-        data = None
+        # Track dry run state using a safe local variable context to avoid variable assignment trapping
+        is_dry_run = DRY_RUN
 
-        # 1. PRIMARY: Try loading from Google Sheets
-        if sheets_client:
-            data = sheets_client.load_portfolio_state()
-            if data:
-                logger.info("Portfolio state loaded from Google Sheets (Primary).")
-            else:
-                logger.error("Failed to load portfolio state from Google Sheets. Sheets is the primary source of truth.")
-        
-        # 2. SECONDARY/FALLBACK: Local JSON only if Sheets client is not configured
-        if not data and not sheets_client:
-            if os.path.exists(cls.STATE_FILE):
+        # -------------------------------------------------------------------
+        # BRANCH 1: DRY RUN MODE -> Load from Sheets / JSON Mock data
+        # -------------------------------------------------------------------
+        if is_dry_run:
+            logger.info("[DRY_RUN=True] Initializing simulated portfolio tracking from cached states.")
+            data = None
+            if sheets_client:
+                data = sheets_client.load_portfolio_state()
+            if not data and os.path.exists(cls.STATE_FILE):
                 with open(cls.STATE_FILE, "r") as f:
                     data = json.load(f)
-                logger.info("Portfolio state loaded from local JSON (Fallback).")
 
-        if not data:
-            from config import NIFTY50_BUDGET, SMALLCAP50_BUDGET
-            logger.info(
-                f"No state found (Sheets or Local). Initialising: nifty50=₹{NIFTY50_BUDGET:,.2f}, "
-                f"smallcap50=₹{SMALLCAP50_BUDGET:,.2f}."
-            )
+            if not data:
+                return cls._create_empty_portfolio(sheets_client)
+
+            n50 = data.get("nifty50", {})
+            sc50 = data.get("smallcap50", {})
             return cls(
-                nifty50=PoolPortfolio("nifty50", NIFTY50_BUDGET, 0.0, 0.0, []),
-                smallcap50=PoolPortfolio("smallcap50", SMALLCAP50_BUDGET, 0.0, 0.0, []),
-                last_updated=datetime.now(IST).isoformat(),
-                trading_day_complete=False,
+                nifty50=PoolPortfolio("nifty50", float(n50.get("capital_remaining", NIFTY50_BUDGET)), float(n50.get("profit_booked", 0)), float(n50.get("total_losses_taken", 0)), n50.get("holdings", [])),
+                smallcap50=PoolPortfolio("smallcap50", float(sc50.get("capital_remaining", SMALLCAP50_BUDGET)), float(sc50.get("profit_booked", 0)), float(sc50.get("total_losses_taken", 0)), sc50.get("holdings", [])),
+                last_updated=data.get("last_updated", ""),
+                trading_day_complete=data.get("trading_day_complete", False),
                 sheets_client=sheets_client
             )
 
+        # -------------------------------------------------------------------
+        # BRANCH 2: LIVE RUN MODE -> Pull directly from Zerodha Kite Broker
+        # -------------------------------------------------------------------
+        logger.info("[DRY_RUN=False] Querying live exchange positions from Zerodha Kite API...")
+        try:
+            from broker import get_broker
+            broker = get_broker()
+            
+            # Defensive check: verify the broker client wrapper and the internal kite attribute are initialized
+            if not broker or not getattr(broker, "kite", None):
+                logger.warning("Broker client wrapper or underlying Kite object not fully initialized. Forcing sequential setup context...")
+                broker.connect()
+                
+            kite_holdings = broker.kite.holdings()
+        except Exception as e:
+            logger.error(f"Failed to fetch live holdings from Zerodha Kite API: {e}. Falling back to local cache.")
+            return cls._load_mock_fallback(sheets_client)
+
+        # Separate historical meta allocations (cumulative historical figures)
+        historical_data = {}
+        if os.path.exists(cls.STATE_FILE):
+            try:
+                with open(cls.STATE_FILE, "r") as f:
+                    historical_data = json.load(f)
+            except Exception:
+                pass
+
+        n50_hist = historical_data.get("nifty50", {})
+        sc50_hist = historical_data.get("smallcap50", {})
+
+        nifty50_holdings = []
+        smallcap50_holdings = []
+        n50_invested = 0.0
+        sc50_invested = 0.0
+
+        # Sort the flat live holdings list into strategy-specific containers
+        for stock in kite_holdings:
+            symbol = stock.get("tradingsymbol")
+            qty = int(stock.get("quantity", 0))
+            
+            # Skip positions completely closed out intraday
+            if qty <= 0:
+                continue
+                
+            buy_price = float(stock.get("average_price", 0.0))
+            amount_invested = round(qty * buy_price, 2)
+
+            parsed_holding = {
+                "symbol": symbol,
+                "quantity": qty,
+                "buy_price": buy_price,
+                "buy_date": stock.get("authorized_date", datetime.now(IST).strftime("%Y-%m-%d")),
+                "amount_invested": amount_invested
+            }
+
+            if symbol in NIFTY50_SYMBOLS:
+                nifty50_holdings.append(parsed_holding)
+                n50_invested += amount_invested
+            elif symbol in NIFTY_SMALLCAP_50_SYMBOLS:
+                smallcap50_holdings.append(parsed_holding)
+                sc50_invested += amount_invested
+            else:
+                logger.warning(f"Live holding {symbol} found but does not belong to any pool universe. Skipping assignment.")
+
+        # Dynamically evaluate exact remaining capital metrics
+        nifty50_capital = round(max(0.0, NIFTY50_BUDGET - n50_invested), 2)
+        smallcap50_capital = round(max(0.0, SMALLCAP50_BUDGET - sc50_invested), 2)
+
+        return cls(
+            nifty50=PoolPortfolio(
+                pool_name="nifty50",
+                capital_remaining=nifty50_capital,
+                profit_booked=float(n50_hist.get("profit_booked", 0.0)),
+                total_losses_taken=float(n50_hist.get("total_losses_taken", 0.0)),
+                holdings=nifty50_holdings
+            ),
+            smallcap50=PoolPortfolio(
+                pool_name="smallcap50",
+                capital_remaining=smallcap50_capital,
+                profit_booked=float(sc50_hist.get("profit_booked", 0.0)),
+                total_losses_taken=float(sc50_hist.get("total_losses_taken", 0.0)),
+                holdings=smallcap50_holdings
+            ),
+            last_updated=datetime.now(IST).isoformat(),
+            trading_day_complete=False,
+            sheets_client=sheets_client
+        )
+
+    @classmethod
+    def _load_mock_fallback(cls, sheets_client) -> "Portfolio":
+        """Helper method to isolate file fallback logic cleanly without scope cross-contamination."""
+        data = None
+        if sheets_client:
+            data = sheets_client.load_portfolio_state()
+        if not data and os.path.exists(cls.STATE_FILE):
+            with open(cls.STATE_FILE, "r") as f:
+                data = json.load(f)
+        if not data:
+            return cls._create_empty_portfolio(sheets_client)
         n50 = data.get("nifty50", {})
         sc50 = data.get("smallcap50", {})
-
-        nifty50 = PoolPortfolio(
-            "nifty50",
-            float(n50.get("capital_remaining", 5000)),
-            float(n50.get("profit_booked", 0)),
-            float(n50.get("total_losses_taken", 0)),
-            n50.get("holdings", []),
-        )
-        smallcap50 = PoolPortfolio(
-            "smallcap50",
-            float(sc50.get("capital_remaining", 5000)),
-            float(sc50.get("profit_booked", 0)),
-            float(sc50.get("total_losses_taken", 0)),
-            sc50.get("holdings", []),
-        )
-        logger.info(
-            f"Portfolio loaded: nifty50 capital=₹{nifty50.capital_remaining:,.2f} "
-            f"holdings={len(nifty50.holdings)} | smallcap50 capital=₹{smallcap50.capital_remaining:,.2f} "
-            f"holdings={len(smallcap50.holdings)}"
-        )
         return cls(
-            nifty50=nifty50,
-            smallcap50=smallcap50,
+            nifty50=PoolPortfolio("nifty50", float(n50.get("capital_remaining", NIFTY50_BUDGET)), float(n50.get("profit_booked", 0)), float(n50.get("total_losses_taken", 0)), n50.get("holdings", [])),
+            smallcap50=PoolPortfolio("smallcap50", float(sc50.get("capital_remaining", SMALLCAP50_BUDGET)), float(sc50.get("profit_booked", 0)), float(sc50.get("total_losses_taken", 0)), sc50.get("holdings", [])),
             last_updated=data.get("last_updated", ""),
             trading_day_complete=data.get("trading_day_complete", False),
+            sheets_client=sheets_client
+        )
+
+    @classmethod
+    def _create_empty_portfolio(cls, sheets_client) -> "Portfolio":
+        return cls(
+            nifty50=PoolPortfolio("nifty50", NIFTY50_BUDGET, 0.0, 0.0, []),
+            smallcap50=PoolPortfolio("smallcap50", SMALLCAP50_BUDGET, 0.0, 0.0, []),
+            last_updated=datetime.now(IST).isoformat(),
+            trading_day_complete=False,
             sheets_client=sheets_client
         )
 

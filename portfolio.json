@@ -1,0 +1,12 @@
+{
+  "nifty50": {
+    "capital": 5000.00,
+    "holdings": [],
+    "profit_booked": 0.0
+  },
+  "smallcap50": {
+    "capital": 5000.00,
+    "holdings": [],
+    "profit_booked": 0.0
+  }
+}

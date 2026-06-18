@@ -123,3 +123,72 @@ timestamp,run_type,broker,action,symbol,quantity,price,order_id,reason,pnl,capit
 2026-04-01T15:21:03.232616+05:30,run,kite,INFO,,,,,,,,[NIFTY50] No holdings at EOD. Nothing to do.
 2026-04-01T15:21:03.232750+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=True) ---
 2026-04-01T15:21:03.232896+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50] No holdings at EOD. Nothing to do.
+2026-06-13T01:28:33.430536+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-13T01:28:36.024126+05:30,run,kite,INFO,,,,,,,,[nifty50][DRY_RUN] Would BUY HDFCBANK x5 @ ₹772.45
+2026-06-13T01:28:36.024615+05:30,run,kite,BUY_DRY,HDFCBANK,5,772.45,DRY_RUN,,0.0,1137.75,pool=nifty50 amount_invested=3862.25
+2026-06-13T01:28:36.024907+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=False) ---
+2026-06-13T01:28:42.165591+05:30,run,kite,INFO,,,,,,,,[smallcap50][DRY_RUN] Would BUY AAVAS x2 @ ₹1405.70
+2026-06-13T01:28:42.166088+05:30,run,kite,BUY_DRY,AAVAS,2,1405.7,DRY_RUN,,0.0,2188.6,pool=smallcap50 amount_invested=2811.4
+2026-06-13T01:41:21.117432+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-13T01:41:23.653326+05:30,run,kite,INFO,,,,,,,,[NIFTY50 ROTATION] HDFCBANK | action=hold | Holding HDFCBANK (score=1.694). SHRIRAMFIN (score=1.673) does not clear the 1.3x rotation threshold.
+2026-06-13T01:41:23.653690+05:30,run,kite,INFO,,,,,,,,[NIFTY50] Holding HDFCBANK.
+2026-06-13T01:41:24.406460+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=False) ---
+2026-06-13T01:41:30.399122+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50 ROTATION] AAVAS | action=hold | Holding AAVAS (score=1.889). ACE (score=1.870) does not clear the 1.3x rotation threshold.
+2026-06-13T01:41:30.399509+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50] Holding AAVAS.
+2026-06-13T01:55:52.124821+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-13T01:55:57.912090+05:30,run,kite,INFO,,,,,,,,[NIFTY50 ROTATION] HDFCBANK | action=hold | Holding HDFCBANK (score=1.694). SHRIRAMFIN (score=1.673) does not clear the 1.3x rotation threshold.
+2026-06-13T01:55:57.912435+05:30,run,kite,INFO,,,,,,,,[NIFTY50] Holding HDFCBANK.
+2026-06-13T01:55:58.677942+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=False) ---
+2026-06-13T01:56:04.693100+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50 ROTATION] AAVAS | action=hold | Holding AAVAS (score=1.889). ACE (score=1.870) does not clear the 1.3x rotation threshold.
+2026-06-13T01:56:04.693517+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50] Holding AAVAS.
+2026-06-13T02:01:14.663884+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-13T02:01:17.135167+05:30,run,kite,INFO,,,,,,,,[nifty50][DRY_RUN] Would BUY HDFCBANK x5 @ ₹772.45
+2026-06-13T02:01:17.135756+05:30,run,kite,BUY_DRY,HDFCBANK,5,772.45,DRY_RUN,,0.0,1137.75,pool=nifty50 amount_invested=3862.25
+2026-06-13T02:01:17.888845+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=False) ---
+2026-06-13T02:01:17.909570+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50] Stop-loss triggered for ACE. Selling.
+2026-06-13T02:01:17.909994+05:30,run,kite,INFO,,,,,,,,[smallcap50][DRY_RUN] Would SELL ACE x4 @ ₹931.05 reason=STOP_LOSS pnl=₹-65.80
+2026-06-13T02:01:17.910407+05:30,run,kite,SELL_DRY,ACE,4,931.05,DRY_RUN,STOP_LOSS,-65.8,8724.2,pool=smallcap50
+2026-06-13T02:01:24.480945+05:30,run,kite,INFO,,,,,,,,[smallcap50][DRY_RUN] Would BUY AAVAS x4 @ ₹1405.70
+2026-06-13T02:01:24.481514+05:30,run,kite,BUY_DRY,AAVAS,4,1405.7,DRY_RUN,,0.0,3101.4,pool=smallcap50 amount_invested=5622.8
+2026-06-13T02:06:06.404969+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-13T02:06:08.780367+05:30,run,kite,INFO,,,,,,,,[NIFTY50 ROTATION] HDFCBANK | action=hold | Holding HDFCBANK (score=1.694). SHRIRAMFIN (score=1.673) does not clear the 1.3x rotation threshold.
+2026-06-13T02:06:08.780707+05:30,run,kite,INFO,,,,,,,,[NIFTY50] Holding HDFCBANK.
+2026-06-13T02:06:09.555312+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=False) ---
+2026-06-13T02:06:15.448075+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50 ROTATION] AAVAS | action=hold | Holding AAVAS (score=1.889). ACE (score=1.870) does not clear the 1.3x rotation threshold.
+2026-06-13T02:06:15.448452+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50] Holding AAVAS.
+2026-06-13T02:12:36.067168+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-13T02:12:38.361071+05:30,run,kite,INFO,,,,,,,,[nifty50][DRY_RUN] Would BUY HDFCBANK x5 @ ₹772.45
+2026-06-13T02:12:38.361821+05:30,run,kite,BUY_DRY,HDFCBANK,5,772.45,DRY_RUN,,0.0,1137.75,pool=nifty50 amount_invested=3862.25
+2026-06-13T02:12:39.118828+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=False) ---
+2026-06-13T02:12:45.013960+05:30,run,kite,INFO,,,,,,,,[smallcap50][DRY_RUN] Would BUY AAVAS x2 @ ₹1405.70
+2026-06-13T02:12:45.014453+05:30,run,kite,BUY_DRY,AAVAS,2,1405.7,DRY_RUN,,0.0,2188.6,pool=smallcap50 amount_invested=2811.4
+2026-06-15T09:00:03.693173+05:30,prerun,kite,INFO,,,,,,,,--- Starting PRERUN (9 AM IST Asian Market Analysis) ---
+2026-06-15T09:00:06.010863+05:30,prerun,kite,INFO,,,,,,,,"Asian Market Bias: BULLISH | Indices: {'NIKKEI_225': np.float64(5.41), 'HANG_SENG': np.float64(0.6), 'KOSPI': np.float64(5.58), 'SSE_COMPOSITE': np.float64(0.91)}"
+2026-06-15T09:00:06.011170+05:30,prerun,kite,INFO,,,,,,,,Processing nifty50 for GTT opportunities...
+2026-06-15T09:00:06.782197+05:30,prerun,kite,INFO,,,,,,,,Bullish bias: Placing GTT aggressive buy for HDFCBANK
+2026-06-15T10:50:07.951118+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-15T10:50:11.881181+05:30,run,kite,INFO,,,,,,,,[NIFTY50 ROTATION] HDFCBANK | action=rotate | BAJFINANCE (score=1.925) is 2.1x better than HDFCBANK (score=0.928). Rotating.
+2026-06-15T12:50:04.414240+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-15T12:50:08.135568+05:30,run,kite,INFO,,,,,,,,[NIFTY50 ROTATION] HDFCBANK | action=rotate | BAJFINANCE (score=1.852) is 2.1x better than HDFCBANK (score=0.888). Rotating.
+2026-06-15T14:50:04.171271+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-15T14:50:07.862740+05:30,run,kite,INFO,,,,,,,,[NIFTY50 ROTATION] HDFCBANK | action=rotate | BAJFINANCE (score=1.866) is 2.1x better than HDFCBANK (score=0.890). Rotating.
+2026-06-16T08:50:09.727339+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-16T08:50:12.793066+05:30,run,kite,INFO,,,,,,,,[NIFTY50 ROTATION] HDFCBANK | action=rotate | BPCL (score=1.852) is 2.1x better than HDFCBANK (score=0.875). Rotating.
+2026-06-16T09:00:03.159221+05:30,prerun,kite,INFO,,,,,,,,--- Starting PRERUN (9 AM IST Asian Market Analysis) ---
+2026-06-16T09:00:04.713966+05:30,prerun,kite,INFO,,,,,,,,Asian Market Bias: NEUTRAL | Indices: {}
+2026-06-16T09:00:04.714229+05:30,prerun,kite,INFO,,,,,,,,Processing nifty50 for GTT opportunities...
+2026-06-16T09:00:04.714381+05:30,prerun,kite,INFO,,,,,,,,Processing smallcap50 for GTT opportunities...
+2026-06-18T09:08:02.247020+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-18T09:08:06.545074+05:30,run,kite,INFO,,,,,,,,[NIFTY50 ROTATION] HDFCBANK | action=rotate | HDFCLIFE (score=1.507) is 1.6x better than HDFCBANK (score=0.936). Rotating.
+2026-06-18T09:12:55.660564+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-18T09:15:52.738710+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-18T09:15:56.805879+05:30,run,kite,BUY,SBILIFE,2,1801.7,260618150070251,,0.0,1396.6,pool=nifty50 RSI=49.6 MACD_cross=True
+2026-06-18T09:15:57.578144+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=False) ---
+2026-06-18T09:16:02.975236+05:30,run,kite,INFO,,,,,,,,[SMALLCAP50 ROTATION] ACE | action=rotate | ANGELONE (score=1.867) is 1.8x better than ACE (score=1.035). Rotating.
+2026-06-18T09:16:03.021289+05:30,run,kite,SELL,ACE,4,966.35,260618150072486,ROTATION,75.4,5075.4,pool=smallcap50
+2026-06-18T09:16:03.838776+05:30,run,kite,BUY,ANGELONE,11,349.7,260618150072773,,0.0,1228.7,pool=smallcap50 RSI=60.7 MACD_cross=True
+2026-06-18T09:44:11.601209+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-18T09:48:27.670290+05:30,run,kite,INFO,,,,,,,,--- Processing pool: NIFTY50 (sell_only=False) ---
+2026-06-18T09:48:30.943141+05:30,run,kite,BUY,SBILIFE,2,1814.3,260618150376518,,0.0,1371.4,pool=nifty50 RSI=52.3 MACD_cross=True
+2026-06-18T09:48:34.937588+05:30,run,kite,INFO,,,,,,,,--- Processing pool: SMALLCAP50 (sell_only=False) ---
+2026-06-18T09:48:40.915373+05:30,run,kite,BUY,ANGELONE,11,350.65,260618150377897,,0.0,1142.85,pool=smallcap50 RSI=61.5 MACD_cross=True

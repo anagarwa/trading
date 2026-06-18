@@ -1,9 +1,9 @@
 """
-main.py — Trading Agent Entry Point
+main.py — Trading Agent Entry Point (Pure Local Edition)
 
-Called by GitHub Actions (via Cloudflare Worker scheduler) as:
-    python main.py run        # Every 2 hours starting 9:20 AM IST
-    python main.py prerun     # Every day at 9:00 AM IST (Pre-market)
+Called by local crontab scheduler as:
+    python3 main.py run         # Multi-interval execution loops
+    python3 main.py prerun      # Pre-market context scanning at 9:00 AM IST
 
 The bot auto-detects whether it's before or after 3 PM IST:
   - Before 3 PM: full analysis (stop-loss, profit-target, rotation, buy)
@@ -14,23 +14,24 @@ Two independent pools are processed in each run:
   - smallcap50: trades from Nifty Smallcap 50       (₹5,000 default)
 """
 
-import requests
-import csv
-import logging
 import os
 import sys
+import csv
+import logging
+import requests
 from datetime import datetime
-
 import pytz
 
-from config import ACTIVE_BROKER, DRY_RUN, PORTFOLIO_SHEET_ID, LOGS_SHEET_ID
+from config import ACTIVE_BROKER, DRY_RUN
 from broker import get_broker
 from agent.market_research import MarketResearch
 from agent.global_research import GlobalMarketResearch
-from agent.notifications import notify_buy, notify_error, notify_hold, notify_run_summary, notify_sell, notify_skip
+from agent.notifications import (
+    notify_buy, notify_error, notify_hold, 
+    notify_run_summary, notify_sell, notify_skip
+)
 from agent.portfolio import Portfolio, PoolPortfolio
 from agent.risk_manager import RiskManager
-from agent.google_sheets import GoogleSheetsClient
 from constants import NIFTY50_SYMBOLS, NIFTY_SMALLCAP_50_SYMBOLS
 
 # ---------------------------------------------------------------------------
@@ -42,17 +43,6 @@ logging.basicConfig(
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Google Sheets Client Setup
-# ---------------------------------------------------------------------------
-sheets_client = None
-if PORTFOLIO_SHEET_ID or LOGS_SHEET_ID:
-    try:
-        sheets_client = GoogleSheetsClient(PORTFOLIO_SHEET_ID, LOGS_SHEET_ID)
-        logger.info("Google Sheets client initialized.")
-    except Exception as e:
-        logger.error(f"Failed to initialize Google Sheets client: {e}")
 
 # ---------------------------------------------------------------------------
 # Run-type validation
@@ -69,7 +59,6 @@ if RUN_TYPE not in ("run", "prerun", "morning", "midday", "eod", "test"):
 if RUN_TYPE == "test":
     print("--- Networking Verification ---")
     try:
-        # This request will travel through the VPC Connector -> Cloud NAT -> Static IP
         current_ip = requests.get('https://ifconfig.me', timeout=10).text.strip()
         print(f"Algo is working! Outgoing Static IP: {current_ip}")
     except Exception as e:
@@ -84,9 +73,9 @@ IST = pytz.timezone("Asia/Kolkata")
 # Determine sell-only mode: after 3 PM IST, no new buys
 _now_ist = datetime.now(IST)
 SELL_ONLY = _now_ist.hour >= 15
-# Legacy compatibility: explicit eod run_type also forces sell-only
 if RUN_TYPE == "eod":
     SELL_ONLY = True
+
 LOG_FILE = "logs/trading_log.csv"
 LOG_HEADERS = [
     "timestamp", "run_type", "broker", "action",
@@ -94,9 +83,8 @@ LOG_HEADERS = [
     "reason", "pnl", "capital_remaining", "notes",
 ]
 
-
 # ---------------------------------------------------------------------------
-# CSV log helpers
+# Local CSV log helpers
 # ---------------------------------------------------------------------------
 
 def _ensure_log_file():
@@ -113,14 +101,8 @@ def _append_log_row(**kwargs):
     row["run_type"] = RUN_TYPE
     row["broker"] = ACTIVE_BROKER
     
-    # 1. Local CSV log
     with open(LOG_FILE, "a", newline="") as f:
         csv.DictWriter(f, fieldnames=LOG_HEADERS).writerow(row)
-    
-    # 2. Google Sheets log
-    if sheets_client:
-        values = [row.get(h, "") for h in LOG_HEADERS]
-        sheets_client.append_log(values)
 
 
 def log_info(message: str):
@@ -129,7 +111,7 @@ def log_info(message: str):
 
 
 def log_trade(action, symbol, quantity, price, order_id="", reason="", pnl=0.0,
-              capital_remaining=0.0, notes=""):
+             capital_remaining=0.0, notes=""):
     logger.info(
         f"[TRADE] {action} {symbol} qty={quantity} @ ₹{price:.2f} "
         f"reason={reason} pnl={pnl:.2f}"
@@ -141,7 +123,6 @@ def log_trade(action, symbol, quantity, price, order_id="", reason="", pnl=0.0,
     )
 
 
-# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Trade execution helpers
 # ---------------------------------------------------------------------------
@@ -258,7 +239,6 @@ def handle_prerun(broker, portfolio: Portfolio):
                 candidate = nifty_research.find_best_buy_candidate(pool.capital_remaining)
                 if candidate:
                     log_info(f"Bullish bias: Placing GTT aggressive buy for {candidate['symbol']}")
-                    # Trigger slightly above current LTP to capture opening momentum
                     trigger = round(candidate["ltp"] * 1.005, 2) 
                     max_invest = risk.max_investment(pool.capital_remaining)
                     qty = int(max_invest // candidate["ltp"])
@@ -267,7 +247,7 @@ def handle_prerun(broker, portfolio: Portfolio):
 
 
 def _try_buy_best_candidate(broker, pool: PoolPortfolio, research: MarketResearch,
-                             exclude_symbol: str | None = None):
+                            exclude_symbol: str | None = None):
     """Shared helper: find the best buy candidate and execute the buy."""
     if pool.capital_remaining < 500:
         msg = f"[{pool.pool_name}] Capital ₹{pool.capital_remaining:.2f} < ₹500. Skipping buy scan."
@@ -290,14 +270,6 @@ def process_pool(broker, pool: PoolPortfolio, risk: RiskManager,
                  research: MarketResearch, sell_only: bool):
     """
     Process a single capital pool (nifty50 or smallcap50).
-
-    sell_only=False (before 3 PM):
-      If holding: stop-loss → profit-target → rotation analysis → buy replacement.
-      If not holding: scan for best buy candidate.
-
-    sell_only=True (after 3 PM):
-      If holding: stop-loss / profit-target / EOD loss threshold.
-      No buy scan at all.
     """
     pool_label = pool.pool_name.upper()
     log_info(f"--- Processing pool: {pool_label} (sell_only={sell_only}) ---")
@@ -363,7 +335,6 @@ def process_pool(broker, pool: PoolPortfolio, risk: RiskManager,
                 notify_hold(pool.pool_name, holding["symbol"], pnl_pct, pool.capital_remaining)
         return
 
-    # No holdings — scan for a new trade (only if before 3 PM)
     if sell_only:
         log_info(f"[{pool_label}] No holdings at EOD. Nothing to do.")
         return
@@ -391,17 +362,17 @@ def main():
         notify_error(err)
         sys.exit(1)
 
-    portfolio = Portfolio.load(sheets_client=sheets_client)
+    # Completely local state initialization via native JSON fallback
+    portfolio = Portfolio.load(sheets_client=None)
     
     if RUN_TYPE == "prerun":
         handle_prerun(broker, portfolio)
         portfolio.save()
-        logger.info("Prerun complete. Portfolio saved.")
+        logger.info("Prerun complete. Portfolio saved locally.")
         return
 
     risk = RiskManager()
 
-    # One research instance per stock universe
     nifty50_research = MarketResearch(broker, stock_universe=NIFTY50_SYMBOLS)
     smallcap_research = MarketResearch(broker, stock_universe=NIFTY_SMALLCAP_50_SYMBOLS)
 
@@ -415,7 +386,7 @@ def main():
     finally:
         portfolio.save()
         notify_run_summary(portfolio.nifty50, portfolio.smallcap50, SELL_ONLY)
-        logger.info("Portfolio state saved. Agent run complete.")
+        logger.info("Portfolio state saved locally. Agent run complete.")
 
 
 if __name__ == "__main__":
