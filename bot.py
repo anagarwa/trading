@@ -1,0 +1,176 @@
+"""F&O starter: PAPER TRADING ONLY. There is no code here that places a real order."""
+import json, os, re, shlex, sqlite3, subprocess, time, traceback
+from datetime import datetime, time as dtime
+from zoneinfo import ZoneInfo
+import requests
+from kiteconnect import KiteConnect
+
+IST = ZoneInfo("Asia/Kolkata")
+E = os.environ
+TG = f"https://api.telegram.org/bot{E['TELEGRAM_TOKEN']}"
+CHAT = int(E["TELEGRAM_CHAT_ID"])
+kite = KiteConnect(api_key=E["KITE_API_KEY"])
+
+CAPITAL, MAX_TOTAL_LOSS, MAX_TRADES_DAY = 10_000, 3_000, 1
+STOP_PCT, TARGET_PCT, CHARGES = 0.20, 0.30, 60      # CHARGES: rough round trip, INR
+OPEN, LAST_ENTRY, SQUARE_OFF = dtime(9, 20), dtime(14, 45), dtime(15, 10)
+
+db = sqlite3.connect("trades.db")
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY, day TEXT, symbol TEXT, qty INT,
+  entry REAL, stop REAL, target REAL, exit REAL, pnl REAL, status TEXT, reason TEXT);
+CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);""")
+
+def get(k, default=None):
+    r = db.execute("SELECT v FROM state WHERE k=?", (k,)).fetchone()
+    return r["v"] if r else default
+
+def put(k, v):
+    with db:
+        db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (k, str(v)))
+
+def now(): return datetime.now(IST)
+def today(): return now().date().isoformat()
+
+def say(text):
+    try:
+        requests.post(f"{TG}/sendMessage", json={"chat_id": CHAT, "text": text[:4000]}, timeout=10)
+    except requests.RequestException:
+        print("telegram send failed")
+
+def position(): return db.execute("SELECT * FROM trades WHERE status='OPEN'").fetchone()
+def total_pnl(): return db.execute("SELECT COALESCE(SUM(pnl),0) s FROM trades").fetchone()["s"]
+def logged_in(): return get("token_day") == today()
+
+def quote(symbol):
+    key = f"NFO:{symbol}"
+    q = kite.quote([key])[key]
+    ts = q.get("timestamp")                          # exchange time, naive IST
+    if not ts or (now().replace(tzinfo=None) - ts).total_seconds() > 60:
+        raise RuntimeError("stale price (market closed or feed problem)")
+    return q["last_price"]
+
+def risk_check(price, qty):
+    """Return a rejection reason, or None. Has the final say on entries."""
+    t = now()
+    if get("halted"): return "halted permanently"
+    if get("paused"): return "paused"
+    if t.weekday() > 4 or not OPEN <= t.time() <= LAST_ENTRY: return "outside entry hours"
+    if position(): return "position already open"
+    n = db.execute("SELECT COUNT(*) c FROM trades WHERE day=?", (today(),)).fetchone()["c"]
+    if n >= MAX_TRADES_DAY: return "daily trade limit reached"
+    if price * qty + CHARGES > CAPITAL + min(total_pnl(), 0): return f"one lot costs {price*qty:.0f}, over capital"
+    if -total_pnl() + price * qty * STOP_PCT + CHARGES > MAX_TOTAL_LOSS: return "would risk breaching total loss limit"
+    return None
+
+def judge(proposal):
+    """LLM veto. Any error, timeout or odd output means reject."""
+    prompt = ("You are a cautious trade reviewer. You may only approve or reject. "
+              "Reply with JSON only: {\"decision\":\"approve\"|\"reject\",\"reason\":\"...\"}\n"
+              + json.dumps(proposal))
+    cmd = shlex.split(E.get("JUDGE_CMD", "sudo -n -H -u judge /home/judge/.local/bin/claude"))
+    cmd += ["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config"]
+    try:
+        out = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                             timeout=60, cwd="/tmp", check=True).stdout
+        text = json.loads(out)["result"]
+        ans = json.loads(re.search(r"\{.*\}", text, re.S).group())
+        return ans["decision"] == "approve", str(ans.get("reason", ""))[:300]
+    except Exception as ex:
+        return False, f"judge unavailable: {type(ex).__name__}"
+
+def enter(symbol):
+    """Manual test signal. A real strategy would call this later."""
+    if not logged_in(): return say("Not logged in. Send /login")
+    row = next((i for i in kite.instruments("NFO") if i["tradingsymbol"] == symbol), None)
+    if not row or row["name"] != "NIFTY" or row["instrument_type"] not in ("CE", "PE"):
+        return say("Use a NIFTY option symbol exactly as shown in Kite")
+    qty, price = row["lot_size"], quote(symbol)
+    why = risk_check(price, qty)
+    if why: return say(f"Risk engine rejected: {why}")
+    ok, reason = judge({"symbol": symbol, "price": price, "qty": qty, "expiry": str(row["expiry"]),
+                        "time": now().isoformat(), "stop_pct": STOP_PCT, "target_pct": TARGET_PCT,
+                        "source": "manual plumbing test"})
+    say(f"Judge {'APPROVED' if ok else 'REJECTED'}: {reason}")
+    fill = quote(symbol) if ok else None
+    status = "OPEN" if ok else "REJECTED"
+    if ok and (abs(fill / price - 1) > 0.02 or risk_check(fill, qty)):
+        return say("Price or limits changed while judging. No trade.")
+    with db:
+        db.execute("INSERT INTO trades(day,symbol,qty,entry,stop,target,status,reason) VALUES(?,?,?,?,?,?,?,?)",
+                   (today() if ok else "rejected", symbol, qty, fill or price,
+                    (fill or price) * (1 - STOP_PCT), (fill or price) * (1 + TARGET_PCT), status, reason))
+    if ok: say(f"PAPER BUY {qty} {symbol} @ {fill}")
+
+def close(p, price, why):
+    pnl = (price - p["entry"]) * p["qty"] - CHARGES
+    with db:
+        db.execute("UPDATE trades SET exit=?, pnl=?, status='CLOSED' WHERE id=?", (price, pnl, p["id"]))
+    say(f"PAPER SELL {p['symbol']} @ {price} ({why}). P&L {pnl:.0f}, total {total_pnl():.0f}")
+    if -total_pnl() >= MAX_TOTAL_LOSS:
+        put("halted", 1)
+        say("Total loss limit hit. Trading halted permanently.")
+
+def monitor():
+    p = position()
+    if not p or not logged_in(): return
+    price = quote(p["symbol"])
+    if price <= p["stop"]: close(p, price, "stop")
+    elif price >= p["target"]: close(p, price, "target")
+    elif now().time() >= SQUARE_OFF or p["day"] != today(): close(p, price, "square off")
+
+def command(text):
+    cmd, _, arg = text.strip().partition(" ")
+    if cmd == "/login":
+        if not arg: return say(f"Log in, then send /login <request_token from the address bar>\n{kite.login_url()}")
+        s = kite.generate_session(arg.strip(), api_secret=E["KITE_API_SECRET"])
+        kite.set_access_token(s["access_token"])
+        put("token", s["access_token"]); put("token_day", today())
+        say("Ready (paper mode)")
+    elif cmd == "/status":
+        say(f"PAPER | logged in: {logged_in()} | paused: {bool(get('paused'))} | halted: {bool(get('halted'))}")
+    elif cmd == "/position":
+        p = position()
+        say(f"{p['symbol']} qty {p['qty']} entry {p['entry']} stop {p['stop']:.2f} now {quote(p['symbol'])}" if p else "No open position")
+    elif cmd == "/pnl":
+        say(f"Total {total_pnl():.0f}; room before halt {MAX_TOTAL_LOSS + total_pnl():.0f}")
+    elif cmd == "/trades":
+        rows = db.execute("SELECT * FROM trades ORDER BY id DESC LIMIT 10").fetchall()
+        say("\n".join(f"{r['day']} {r['symbol']} {r['status']} pnl={r['pnl']} {r['reason']}" for r in rows) or "No trades")
+    elif cmd == "/test": enter(arg.strip().upper())
+    elif cmd == "/pause": put("paused", 1); say("Paused: no new entries")
+    elif cmd == "/resume":
+        with db: db.execute("DELETE FROM state WHERE k='paused'")
+        say("Resumed")
+    elif cmd == "/kill":
+        put("paused", 1)
+        p = position()
+        if p: close(p, quote(p["symbol"]), "kill")
+        say("Killed: paused, paper position closed")
+    else: say("/login /status /position /pnl /trades /test SYMBOL /pause /resume /kill")
+
+def main():
+    if logged_in(): kite.set_access_token(get("token"))
+    say("Bot started (paper mode)")
+    offset, last_error = int(get("offset", 0)), 0
+    while True:
+        try:
+            r = requests.get(f"{TG}/getUpdates", params={"offset": offset, "timeout": 5}, timeout=15).json()
+            for u in r.get("result", []):
+                offset = u["update_id"] + 1
+                put("offset", offset)
+                m = u.get("message", {})
+                if m.get("chat", {}).get("id") == CHAT and m.get("text"):
+                    command(m["text"])
+            monitor()
+            if E.get("HEARTBEAT_URL"): requests.get(E["HEARTBEAT_URL"], timeout=5)
+        except Exception as ex:
+            traceback.print_exc()
+            if time.time() - last_error > 300:       # do not flood the phone
+                say(f"Error: {type(ex).__name__}: {ex}" if not isinstance(ex, requests.RequestException) else "Network error")
+                last_error = time.time()
+            time.sleep(5)
+
+if __name__ == "__main__":
+    main()
