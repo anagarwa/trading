@@ -266,7 +266,8 @@ def command(text):
     elif cmd == "/test": enter(arg.strip().upper())
     elif cmd == "/backtest":
         if not logged_in(): return say("Log in first")
-        subprocess.Popen([sys.executable, "backtest.py", "--notify"])
+        capital = int(arg) if arg.strip().isdigit() else CAPITAL
+        subprocess.Popen([sys.executable, "backtest.py", "--notify", f"--capital={capital}"])
         say("Backtest started. The result will follow.")
     elif cmd == "/pause": put("paused", 1); say("Paused: no new entries")
     elif cmd == "/resume":

@@ -83,7 +83,7 @@ def analyse(days, vix, end):
     valid = sorted(days)
     split = valid[int(len(valid) * 0.6)]          # same date split for every variant
     base = run(days, vix, end, *VARIANTS["A current"])
-    lines = ["ESTIMATE ONLY (modelled option prices, no judge)", "", "Breakdown of current strategy, avg per trade:"]
+    lines = [f"ESTIMATE ONLY (modelled option prices, no judge). Capital {CAPITAL}, one lot", "", "Breakdown of current strategy, avg per trade:"]
     mean = lambda xs: sum(xs) / len(xs) if xs else 0
     lines.append(f"before costs {mean([t['gross'] for _, t in base]):.0f}, after {mean([t['pnl'] for _, t in base]):.0f}")
     low = run(days, vix, end, VARIANTS["A current"][0], {"slip": .0025})
@@ -98,13 +98,16 @@ def analyse(days, vix, end):
         all_ = run(days, vix, end, keep, params)
         a = stats([x for x in all_ if x[0] < split]); b = stats([x for x in all_ if x[0] >= split])
         lines.append(f"{name}: {a[0]}/{a[1]:.0f}/{a[2]:.0f} | {b[0]}/{b[1]:.0f}/{b[2]:.0f}")
-        if a[0] >= 50 and b[0] >= 30 and a[1] > 0 and b[1] > 0 and stats(all_)[2] <= 3000:
+        if a[0] >= 50 and b[0] >= 30 and a[1] > 0 and b[1] > 0 and stats(all_)[2] <= 0.3 * CAPITAL:
             passed.append(name)
-    lines += ["", "Pass mark: profit in both periods, 50+/30+ trades, worst fall <= 3000.",
+    lines += ["", f"Pass mark: profit in both periods, 50+/30+ trades, worst fall <= {0.3 * CAPITAL:.0f}.",
               f"Passed: {', '.join(passed) if passed else 'NONE. Do not go live.'}"]
     return "\n".join(lines)
 
 def main():
+    global CAPITAL
+    for arg in sys.argv[1:]:
+        if arg.startswith("--capital="): CAPITAL = int(arg.split("=")[1])
     env = dict(os.environ)
     if os.path.exists(".env"):
         for line in open(".env"):
