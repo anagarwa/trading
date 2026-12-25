@@ -6,8 +6,11 @@ import journal, strategy
 CAPITAL, MAX_LOSS = 10_000, 3_000                  # per plan
 LAST_ENTRY, SQUARE_OFF = dtime(14, 45), dtime(15, 10)
 NAMES = {"F": "Option buying", "S": "Hedged spread", "E": "Stock intraday"}
-STOCKS = ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "SBIN", "ITC", "TATASTEEL",
-          "AXISBANK", "BHARTIARTL", "ONGC", "NTPC", "POWERGRID"]
+# Nifty 50 as of December 2026 (changes at index reviews)
+STOCKS = """ADANIENT ADANIPORTS APOLLOHOSP ASIANPAINT AXISBANK BSE BAJAJ-AUTO BAJFINANCE BAJAJFINSV BEL
+BHARTIARTL CIPLA COALINDIA DRREDDY EICHERMOT ETERNAL GRASIM HCLTECH HDFCBANK HDFCLIFE HINDALCO HINDUNILVR
+ICICIBANK ITC INFY INDIGO JSWSTEEL JIOFIN KOTAKBANK LT M&M MARUTI MAXHEALTH NTPC NESTLEIND ONGC POWERGRID
+RELIANCE SBILIFE SHRIRAMFIN SBIN SUNPHARMA TCS TATACONSUM TMPV TATASTEEL TECHM TITAN TRENT ULTRACEMCO""".split()
 b = None                                            # the bot module
 tokens = {}
 
@@ -153,26 +156,48 @@ def scan_nifty(waiting):
         except Exception as ex:
             b.log("error", f"[{plan}] {type(ex).__name__}: {ex}")
 
+def opening_levels():
+    """Each stock's 09:15-09:30 high and low, downloaded once a day."""
+    saved = json.loads(b.get("levels") or "{}")
+    if saved.get("day") != b.today(): saved = {"day": b.today(), "levels": {}, "done": []}
+    for name, token in tokens.items():
+        if name in saved["levels"]: continue
+        time.sleep(0.35)                              # Kite historical data rate limit
+        opening = [x for x in bars_today(token) if x["date"].time() < strategy.RANGE_END]
+        if len(opening) >= 3:
+            saved["levels"][name] = [max(x["high"] for x in opening), min(x["low"] for x in opening)]
+    b.put("levels", json.dumps(saved))
+    return saved
+
 def scan_stocks():
     if not tokens:
         tokens.update({i["tradingsymbol"]: i["instrument_token"] for i in b.kite.instruments("NSE")
                        if i["tradingsymbol"] in STOCKS})
+        if len(tokens) < len(STOCKS): b.log("error", f"Not found on NSE: {sorted(set(STOCKS) - set(tokens))}")
+    saved = opening_levels()
+    levels, done = saved["levels"], set(saved["done"])
+    quotes = b.kite.quote([f"NSE:{n}" for n in levels])          # one request for all of them
+    above = [n for n, (high, _) in levels.items() if n not in done and quotes[f"NSE:{n}"]["last_price"] > high]
     fresh = []
-    for name, token in tokens.items():
-        time.sleep(0.35)                              # Kite historical data rate limit
-        bars = bars_today(token)
-        opening = [x for x in bars if x["date"].time() < strategy.RANGE_END]
-        if len(opening) < 3: continue
-        high, low = max(x["high"] for x in opening), min(x["low"] for x in opening)
+    for name in above:
+        time.sleep(0.35)
+        bars = bars_today(tokens[name])
+        high, low = levels[name]
         first = next((x for x in bars if x["date"].time() >= strategy.RANGE_END and x["close"] > high), None)
-        if first and first is bars[-1]: fresh.append(((first["close"] - high) / high, name, first["close"], high, low))
-    b.log("scan", f"Stocks checked: {len(tokens)}, fresh upward breakouts: "
+        if not first: continue
+        done.add(name)                                # its first breakout has happened
+        if first is bars[-1]: fresh.append(((first["close"] - high) / high, name, first["close"], high, low))
+    saved["done"] = sorted(done)
+    b.put("levels", json.dumps(saved))
+    b.log("scan", f"Stocks checked: {len(levels)}, above opening high: {len(above)}, fresh breakouts: "
                   f"{', '.join(f[1] for f in fresh) or 'none'}")
     for _, name, close, high, low in sorted(fresh, reverse=True):
         key = f"NSE:{name}"
         ask = b.kite.quote([key])[key]["depth"]["sell"][0]["price"]
         qty = int((CAPITAL + min(total("E"), 0) - 30) // ask) if ask else 0
-        if qty < 1: continue
+        if qty < 1:
+            b.log("option", f"[E] {name} at {ask}: rejected, one share costs more than the plan has")
+            continue
         if take("E", [{"key": key, "sign": 1, "qty": qty, "entry": 0}], f"BUY {name}",
                 {"signal": "opening range breakout", "close": close, "range_high": high, "range_low": low}): return
 
