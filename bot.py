@@ -130,17 +130,22 @@ def pick_option(side, spot):
     quotes = kite.quote([f"NFO:{i['tradingsymbol']}" for i in rows])
     for i in rows:
         price = quotes.get(f"NFO:{i['tradingsymbol']}", {}).get("last_price", 0)
-        if price >= MIN_PREMIUM and not risk_check(price, i["lot_size"]):
-            return i
+        why = f"premium below {MIN_PREMIUM}" if price < MIN_PREMIUM else risk_check(price, i["lot_size"])
+        log("option", f"{i['tradingsymbol']} at {price}: {'rejected, ' + why if why else 'selected'}")
+        if not why: return i
     return None
 
 def scan():
     """Run the strategy once per completed 5-minute candle; one signal per day."""
     t = now()
-    if not logged_in() or get("signal_day") == today() or get("paused") or get("halted"): return
-    if t.weekday() > 4 or not strategy.RANGE_END < t.time() <= dtime(14, 50) or position(): return
+    if t.weekday() > 4 or not strategy.RANGE_END < t.time() <= dtime(14, 50): return
     slot = f"{today()} {t.hour}:{t.minute // 5}"
     if get("scanned") == slot or t.second < 5: return
+    skip = ("not logged in" if not logged_in() else "halted" if get("halted") else "paused" if get("paused")
+            else "position open" if position() else "today's signal already used" if get("signal_day") == today() else None)
+    if skip:
+        put("scanned", slot)
+        return log("scan", f"Not scanning: {skip}")
     put("scanned", slot)
     start = t.replace(hour=9, minute=15, second=0, microsecond=0, tzinfo=None)
     bars = [b for b in kite.historical_data(strategy.INDEX_TOKEN, start, t.replace(tzinfo=None), "5minute")
