@@ -1,4 +1,4 @@
-"""F&O starter: PAPER TRADING ONLY. There is no code here that places a real order."""
+"""Trading bot: PAPER TRADING ONLY. There is no code here that places a real order."""
 import json, os, re, secrets, shlex, subprocess, sys, time, traceback
 from datetime import datetime, time as dtime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -7,18 +7,13 @@ from zoneinfo import ZoneInfo
 import requests
 from kiteconnect import KiteConnect
 from kiteconnect.exceptions import TokenException
-import journal, strategy
+import journal, plans, strategy
 
 IST = ZoneInfo("Asia/Kolkata")
 E = os.environ
 TG = f"https://api.telegram.org/bot{E['TELEGRAM_TOKEN']}"
 CHAT = int(E["TELEGRAM_CHAT_ID"])
 kite = KiteConnect(api_key=E["KITE_API_KEY"])
-
-CAPITAL, MAX_TOTAL_LOSS, MAX_TRADES_DAY = 10_000, 3_000, 1
-STOP_PCT, TARGET_PCT, CHARGES = 0.20, 0.30, 60      # CHARGES: rough round trip, INR
-MIN_PREMIUM = 40                                    # skip far out-of-the-money options
-OPEN, LAST_ENTRY, SQUARE_OFF = dtime(9, 20), dtime(14, 45), dtime(15, 10)
 
 db = journal.connect()
 db.executescript("""
@@ -46,32 +41,9 @@ def say(text, record=True):
     except requests.RequestException:
         log("error", "Telegram send failed")
 
-def position(): return db.execute("SELECT * FROM trades WHERE status='OPEN'").fetchone()
-def total_pnl(): return db.execute("SELECT COALESCE(SUM(pnl),0) s FROM trades").fetchone()["s"]
 # Kite tokens expire around 6 AM, so a "session day" starts then
 def session_day(): return (now() - timedelta(hours=6)).date().isoformat()
 def logged_in(): return get("token_day") == session_day()
-
-def quote(symbol):
-    key = f"NFO:{symbol}"
-    q = kite.quote([key])[key]
-    ts = q.get("timestamp")                          # exchange time, naive IST
-    if not ts or (now().replace(tzinfo=None) - ts).total_seconds() > 60:
-        raise RuntimeError("stale price (market closed or feed problem)")
-    return q["last_price"]
-
-def risk_check(price, qty):
-    """Return a rejection reason, or None. Has the final say on entries."""
-    t = now()
-    if get("halted"): return "halted permanently"
-    if get("paused"): return "paused"
-    if t.weekday() > 4 or not OPEN <= t.time() <= LAST_ENTRY: return "outside entry hours"
-    if position(): return "position already open"
-    n = db.execute("SELECT COUNT(*) c FROM trades WHERE day=?", (today(),)).fetchone()["c"]
-    if n >= MAX_TRADES_DAY: return "daily trade limit reached"
-    if price * qty + CHARGES > CAPITAL + min(total_pnl(), 0): return f"one lot costs {price*qty:.0f}, over capital"
-    if -total_pnl() + price * qty * STOP_PCT + CHARGES > MAX_TOTAL_LOSS: return "would risk breaching total loss limit"
-    return None
 
 def judge(proposal):
     """LLM veto. Any error, timeout or odd output means reject."""
@@ -91,86 +63,12 @@ def judge(proposal):
         log("error", f"Judge failed: {type(ex).__name__}: {ex}")
         return False, f"judge unavailable: {type(ex).__name__}"
 
-def place(row, context):
-    """Risk check, judge, then paper fill."""
-    symbol, qty = row["tradingsymbol"], row["lot_size"]
-    price = quote(symbol)
-    why = risk_check(price, qty)
-    if why: return say(f"Risk engine rejected {symbol}: {why}")
-    ok, reason = judge({"symbol": symbol, "price": price, "qty": qty, "expiry": str(row["expiry"]),
-                        "time": now().isoformat(), "stop_pct": STOP_PCT, "target_pct": TARGET_PCT, **context})
-    say(f"Judge {'APPROVED' if ok else 'REJECTED'} {symbol}: {reason}")
-    fill = quote(symbol) if ok else None
-    if ok and (abs(fill / price - 1) > 0.02 or risk_check(fill, qty)):
-        return say("Price or limits changed while judging. No trade.")
-    with db:
-        db.execute("INSERT INTO trades(day,symbol,qty,entry,stop,target,status,reason) VALUES(?,?,?,?,?,?,?,?)",
-                   (today() if ok else "rejected", symbol, qty, fill or price,
-                    (fill or price) * (1 - STOP_PCT), (fill or price) * (1 + TARGET_PCT),
-                    "OPEN" if ok else "REJECTED", reason))
-    if ok: say(f"PAPER BUY {qty} {symbol} @ {fill}")
-
-def enter(symbol):
-    """Manual plumbing test."""
-    if not logged_in(): return say("Not logged in. Send /login")
-    row = next((i for i in kite.instruments("NFO") if i["tradingsymbol"] == symbol), None)
-    if not row or row["name"] != "NIFTY" or row["instrument_type"] not in ("CE", "PE"):
-        return say("Use a NIFTY option symbol exactly as shown in Kite")
-    place(row, {"source": "manual plumbing test"})
-
-def pick_option(side, spot):
-    """Nearest-to-money NIFTY option (next expiry after today) that fits capital and loss limits."""
-    rows = [i for i in kite.instruments("NFO") if i["name"] == "NIFTY"
-            and i["instrument_type"] == side and i["expiry"] > now().date()]
-    if not rows: return None
-    expiry = min(i["expiry"] for i in rows)
-    otm = 1 if side == "CE" else -1
-    rows = sorted((i for i in rows if i["expiry"] == expiry and (i["strike"] - spot) * otm >= -50),
-                  key=lambda i: abs(i["strike"] - spot))[:15]
-    quotes = kite.quote([f"NFO:{i['tradingsymbol']}" for i in rows])
-    for i in rows:
-        price = quotes.get(f"NFO:{i['tradingsymbol']}", {}).get("last_price", 0)
-        why = f"premium below {MIN_PREMIUM}" if price < MIN_PREMIUM else risk_check(price, i["lot_size"])
-        log("option", f"{i['tradingsymbol']} at {price}: {'rejected, ' + why if why else 'selected'}")
-        if not why: return i
-    return None
-
-def scan():
-    """Run the strategy once per completed 5-minute candle; one signal per day."""
-    t = now()
-    if t.weekday() > 4 or not strategy.RANGE_END < t.time() <= dtime(14, 50): return
-    slot = f"{today()} {t.hour}:{t.minute // 5}"
-    if get("scanned") == slot or t.second < 5: return
-    skip = ("not logged in" if not logged_in() else "halted" if get("halted") else "paused" if get("paused")
-            else "position open" if position() else "today's signal already used" if get("signal_day") == today() else None)
-    if skip:
-        put("scanned", slot)
-        return log("scan", f"Not scanning: {skip}")
-    put("scanned", slot)
-    start = t.replace(hour=9, minute=15, second=0, microsecond=0, tzinfo=None)
-    bars = [b for b in kite.historical_data(strategy.INDEX_TOKEN, start, t.replace(tzinfo=None), "5minute")
-            if b["date"].date() == t.date() and b["date"] + strategy.BAR <= t]
-    journal.save_candles(db, bars)
-    hit = strategy.first_breakout(bars)
-    if not hit:
-        opening = [b for b in bars if b["date"].time() < strategy.RANGE_END]
-        if opening:
-            log("scan", f"NIFTY {bars[-1]['close']}, range {min(b['low'] for b in opening)}-{max(b['high'] for b in opening)}: no breakout")
-        return
-    bar, side, high, low = hit
-    put("signal_day", today())
-    if t - (bar["date"] + strategy.BAR) > strategy.BAR:
-        return say("Breakout happened before I was watching. No trade today.")
-    say(f"Signal: {side}. NIFTY closed {bar['close']} outside {low}-{high}")
-    row = pick_option(side, bar["close"])
-    if not row: return say("No option fits the capital and risk limits. No trade today.")
-    place(row, {"source": "opening range breakout", "direction": side, "nifty_close": bar["close"],
-                "range_high": high, "range_low": low})
+plans.init(sys.modules[__name__])
 
 def daily_messages():
     t = now()
     if t.weekday() > 4: return
-    if t.time() >= dtime(8, 45) and t.time() < LAST_ENTRY and not logged_in() and get("reminded") != today():
+    if t.time() >= dtime(8, 45) and t.time() < plans.LAST_ENTRY and not logged_in() and get("reminded") != today():
         put("reminded", today())
         say("Good morning. Please log in using your bookmark.")
     if t.time() >= dtime(15, 20) and get("summary") != today():
@@ -179,31 +77,7 @@ def daily_messages():
             start = t.replace(hour=9, minute=15, second=0, microsecond=0, tzinfo=None)
             try: journal.save_candles(db, kite.historical_data(strategy.INDEX_TOKEN, start, t.replace(tzinfo=None), "5minute"))
             except Exception as ex: log("error", f"Could not save candles: {type(ex).__name__}")
-        rows = db.execute("SELECT * FROM trades WHERE day=?", (today(),)).fetchall()
-        day = sum(r["pnl"] or 0 for r in rows)
-        say(f"Day end: {len(rows)} paper trade(s), P&L {day:.0f}, total {total_pnl():.0f}")
-
-def close(p, price, why):
-    pnl = (price - p["entry"]) * p["qty"] - CHARGES
-    with db:
-        db.execute("UPDATE trades SET exit=?, pnl=?, status='CLOSED' WHERE id=?", (price, pnl, p["id"]))
-    say(f"PAPER SELL {p['symbol']} @ {price} ({why}). P&L {pnl:.0f}, total {total_pnl():.0f}")
-    if -total_pnl() >= MAX_TOTAL_LOSS:
-        put("halted", 1)
-        say("Total loss limit hit. Trading halted permanently.")
-
-def monitor():
-    p = position()
-    if not p or not logged_in(): return
-    price = quote(p["symbol"])
-    put("mark", price)
-    slot = f"{today()} {now().hour}:{now().minute // 5}"
-    if get("marked") != slot:
-        put("marked", slot)
-        log("position", f"{p['symbol']} at {price} (stop {p['stop']:.2f}, target {p['target']:.2f})")
-    if price <= p["stop"]: close(p, price, "stop")
-    elif price >= p["target"]: close(p, price, "target")
-    elif now().time() >= SQUARE_OFF or p["day"] != today(): close(p, price, "square off")
+        say("Day end\n" + plans.summary())
 
 def finish_login(request_token):
     s = kite.generate_session(request_token, api_secret=E["KITE_API_SECRET"])
@@ -254,19 +128,18 @@ def command(text):
         if not arg: return say(login_link(), record=False)     # holds the login secret
         finish_login(arg.strip())
     elif cmd == "/status":
-        say(f"PAPER | logged in: {logged_in()} | paused: {bool(get('paused'))} | halted: {bool(get('halted'))}")
+        halted = [p for p in plans.NAMES if get(f"halted_{p}")]
+        say(f"PAPER | logged in: {logged_in()} | paused: {bool(get('paused'))} | halted plans: {halted or 'none'}")
     elif cmd == "/position":
-        p = position()
-        say(f"{p['symbol']} qty {p['qty']} entry {p['entry']} stop {p['stop']:.2f} now {quote(p['symbol'])}" if p else "No open position")
-    elif cmd == "/pnl":
-        say(f"Total {total_pnl():.0f}; room before halt {MAX_TOTAL_LOSS + total_pnl():.0f}")
+        rows = plans.open_trades()
+        say("\n".join(f"[{r['plan']}] {r['symbol']}: {get('mark_' + str(r['id']))}{'' if r['approved'] else ' (shadow)'}" for r in rows) or "No open positions")
+    elif cmd == "/pnl": say(plans.summary())
     elif cmd == "/trades":
-        rows = db.execute("SELECT * FROM trades ORDER BY id DESC LIMIT 10").fetchall()
-        say("\n".join(f"{r['day']} {r['symbol']} {r['status']} pnl={r['pnl']} {r['reason']}" for r in rows) or "No trades")
-    elif cmd == "/test": enter(arg.strip().upper())
+        rows = db.execute("SELECT * FROM trades WHERE plan IS NOT NULL ORDER BY id DESC LIMIT 10").fetchall()
+        say("\n".join(f"{r['day']} [{r['plan']}] {r['symbol']} {r['status']} pnl={r['pnl']} approved={r['approved']}" for r in rows) or "No trades")
     elif cmd == "/backtest":
         if not logged_in(): return say("Log in first")
-        capital = int(arg) if arg.strip().isdigit() else CAPITAL
+        capital = int(arg) if arg.strip().isdigit() else plans.CAPITAL
         subprocess.Popen([sys.executable, "backtest.py", "--notify", f"--capital={capital}"])
         say("Backtest started. The result will follow.")
     elif cmd == "/pause": put("paused", 1); say("Paused: no new entries")
@@ -275,10 +148,10 @@ def command(text):
         say("Resumed")
     elif cmd == "/kill":
         put("paused", 1)
-        p = position()
-        if p: close(p, quote(p["symbol"]), "kill")
-        say("Killed: paused, paper position closed")
-    else: say("/login /status /position /pnl /trades /test SYMBOL /backtest /pause /resume /kill")
+        plans.monitor(force="kill")
+        left = len(plans.open_trades())
+        say(f"Killed: paused. {left} position(s) could not be priced and remain open." if left else "Killed: paused, all paper positions closed")
+    else: say("/login /status /position /pnl /trades /backtest /pause /resume /kill")
 
 def poll_telegram(offset):
     """A Telegram outage must never stop position monitoring or scanning."""
@@ -308,8 +181,8 @@ def main():
             offset = poll_telegram(offset)
             if callback: callback.handle_request()
             daily_messages()
-            monitor()
-            scan()
+            plans.monitor()
+            plans.scan()
             put("alive", now().isoformat())
             if E.get("HEARTBEAT_URL"): requests.get(E["HEARTBEAT_URL"], timeout=5)
         except TokenException:

@@ -35,8 +35,9 @@ Run these on the VM as your normal user, from this folder (~/trading).
 Live orders, broker-side stop-loss, position reconciliation,
 dashboard, holiday calendar (stale-price check blocks entries meanwhile).
 
-## Automatic mode
-After the daily login the bot scans for a NIFTY opening-range breakout and paper trades it. `/backtest` sends an estimate.
 
 ## Dashboard
 `bash setup.sh` installs it at `https://<host>/dashboard` (user `admin`, password in `.env`).
+
+## Three paper plans
+Option buying (F), hedged spread (S), stock intraday (E). Rs 10,000 and a Rs 3,000 loss limit each. Rules are in plans.py.

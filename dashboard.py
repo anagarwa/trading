@@ -30,20 +30,21 @@ def page(day):
     now = datetime.now(IST)
     today = now.date().isoformat()
     state = lambda k: (db.execute("SELECT v FROM state WHERE k=?", (k,)).fetchone() or [None])[0]
-    total = db.execute("SELECT COALESCE(SUM(pnl),0) FROM trades").fetchone()[0]
+    plan_total = lambda p: db.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE plan=? AND approved=1", (p,)).fetchone()[0]
     try: age = (now - datetime.fromisoformat(state("alive"))).total_seconds()
     except (TypeError, ValueError): age = 1e9
     session = (now - timedelta(hours=6)).date().isoformat()
-    pos = db.execute("SELECT * FROM trades WHERE status='OPEN'").fetchone()
+    pos = db.execute("SELECT * FROM trades WHERE status='OPEN' AND plan IS NOT NULL").fetchall()
     cards = [("Bot", "running" if age < 120 else "NOT RESPONDING"), ("Mode", "PAPER"),
              ("Kite login", "yes" if state("token_day") == session else "no"),
-             ("Entries", "halted" if state("halted") else "paused" if state("paused") else "on"),
-             ("Total P&L", f"{total:.0f}"),
-             ("Open position", f"{pos['symbol']} entry {pos['entry']} now {state('mark')}" if pos else "none")]
-    days = db.execute("""SELECT d.day, COUNT(t.id), COALESCE(SUM(t.pnl),0) FROM
+             ("Entries", "paused" if state("paused") else "on")]
+    for p, name in (("F", "Option buying"), ("S", "Hedged spread"), ("E", "Stock intraday")):
+        cards.append((f"{p}: {name}", f"{plan_total(p):.0f}" + (" HALTED" if state(f"halted_{p}") else "")))
+    cards.append(("Open now", ", ".join(f"{r['plan']}{'' if r['approved'] else ' shadow'}: {state('mark_' + str(r['id']))}" for r in pos) or "none"))
+    days = db.execute("""SELECT d.day, COUNT(t.id), COALESCE(SUM(CASE WHEN t.approved=0 THEN 0 ELSE t.pnl END),0) FROM
         (SELECT day FROM events UNION SELECT day FROM trades WHERE day!='rejected') d
         LEFT JOIN trades t ON t.day=d.day GROUP BY d.day ORDER BY d.day DESC""").fetchall()
-    trades = db.execute("SELECT symbol,qty,entry,stop,target,exit,pnl,status,reason FROM trades WHERE day=?", (day,)).fetchall()
+    trades = db.execute("SELECT plan,CASE approved WHEN 0 THEN 'no (shadow)' ELSE 'yes' END,symbol,qty,entry,stop,target,exit,pnl,status,reason FROM trades WHERE day=?", (day,)).fetchall()
     events = db.execute("SELECT time,kind,message FROM events WHERE day=? ORDER BY id DESC", (day,)).fetchall()
     bars = db.execute("SELECT * FROM candles WHERE day=? ORDER BY ts", (day,)).fetchall()
     job = json.loads(state("backtest") or "null")
@@ -64,7 +65,7 @@ def page(day):
 table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #8884;padding:5px 8px;text-align:left;vertical-align:top;white-space:pre-wrap}}
 </style><h2>Trading bot</h2>{''.join(f"<div class=c>{escape(k)}<b>{escape(v)}</b></div>" for k, v in cards)}{backtest}
 <h3>{escape(day)}</h3>{chart(bars)}
-<h3>Trades and rejections</h3>{table(("Symbol","Qty","Entry","Stop","Target","Exit","P&L","Status","Judge reason"), [tuple(r) for r in trades])
+<h3>Trades and rejections</h3>{table(("Plan","Approved","Trade","Qty","Entry","Stop ₹","Target ₹","Exit","P&L","Status","Judge reason"), [tuple(r) for r in trades])
   if trades else "<p class=m>No trades. Rejections appear in the activity log.</p>"}
 <h3>Activity (newest first)</h3>{table(("Time","Type","What happened"), [tuple(r) for r in events])}
 <h3>History</h3><table><tr><th>Day</th><th>Trades</th><th>P&L</th></tr>{links}</table>"""
