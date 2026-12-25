@@ -1,6 +1,8 @@
 """F&O starter: PAPER TRADING ONLY. There is no code here that places a real order."""
-import json, os, re, shlex, sqlite3, subprocess, time, traceback
+import json, os, re, secrets, shlex, sqlite3, subprocess, time, traceback
 from datetime import datetime, time as dtime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, quote as urlquote, urlparse
 from zoneinfo import ZoneInfo
 import requests
 from kiteconnect import KiteConnect
@@ -120,14 +122,51 @@ def monitor():
     elif price >= p["target"]: close(p, price, "target")
     elif now().time() >= SQUARE_OFF or p["day"] != today(): close(p, price, "square off")
 
+def finish_login(request_token):
+    s = kite.generate_session(request_token, api_secret=E["KITE_API_SECRET"])
+    kite.set_access_token(s["access_token"])
+    put("token", s["access_token"]); put("token_day", today()); put("nonce", "")
+    say("Ready (paper mode)")
+
+def login_link():
+    if not E.get("CALLBACK_PORT"):
+        return f"Log in, then send /login <request_token from the address bar>\n{kite.login_url()}"
+    nonce = secrets.token_urlsafe(16)          # ties the redirect to this /login
+    put("nonce", nonce)
+    return f"Tailscale on, then log in:\n{kite.login_url()}&redirect_params={urlquote('state=' + nonce)}"
+
+class Callback(BaseHTTPRequestHandler):
+    timeout = 5
+    def do_GET(self):
+        url = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        code, msg = 400, "Login link not valid. Send /login again."
+        nonce = get("nonce")
+        if url.path == "/kite/callback" and nonce and q.get("state") == nonce and q.get("request_token"):
+            try:
+                finish_login(q["request_token"])
+                code, msg = 200, "Logged in. You can close this page."
+            except Exception as ex:
+                say(f"Login failed: {type(ex).__name__}")
+                msg = "Login failed. Send /login again."
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(msg.encode())
+    def log_message(self, *args):              # keep tokens out of the journal
+        pass
+
+def start_callback():
+    if not E.get("CALLBACK_PORT"): return None
+    server = HTTPServer(("127.0.0.1", int(E["CALLBACK_PORT"])), Callback)
+    server.timeout = 0                         # polled from the main loop
+    return server
+
 def command(text):
     cmd, _, arg = text.strip().partition(" ")
     if cmd == "/login":
-        if not arg: return say(f"Log in, then send /login <request_token from the address bar>\n{kite.login_url()}")
-        s = kite.generate_session(arg.strip(), api_secret=E["KITE_API_SECRET"])
-        kite.set_access_token(s["access_token"])
-        put("token", s["access_token"]); put("token_day", today())
-        say("Ready (paper mode)")
+        if not arg: return say(login_link())
+        finish_login(arg.strip())
     elif cmd == "/status":
         say(f"PAPER | logged in: {logged_in()} | paused: {bool(get('paused'))} | halted: {bool(get('halted'))}")
     elif cmd == "/position":
@@ -154,6 +193,7 @@ def main():
     if logged_in(): kite.set_access_token(get("token"))
     say("Bot started (paper mode)")
     offset, last_error = int(get("offset", 0)), 0
+    callback = start_callback()
     while True:
         try:
             r = requests.get(f"{TG}/getUpdates", params={"offset": offset, "timeout": 5}, timeout=15).json()
@@ -163,6 +203,7 @@ def main():
                 m = u.get("message", {})
                 if m.get("chat", {}).get("id") == CHAT and m.get("text"):
                     command(m["text"])
+            if callback: callback.handle_request()
             monitor()
             if E.get("HEARTBEAT_URL"): requests.get(E["HEARTBEAT_URL"], timeout=5)
         except Exception as ex:

@@ -20,6 +20,13 @@ Run these on the VM as your normal user, from this folder (~/trading).
    Copy request_token from the address bar and send: /login THE_TOKEN
 6. In market hours: /test <NIFTY option symbol priced low enough for one lot>
 
+## Automatic login callback (optional)
+1. `curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`; install Tailscale on your phone with the same account.
+2. `sudo tailscale serve --bg 8080` (accept the HTTPS prompt), then `tailscale serve status` shows your https address.
+3. In the Kite app set the redirect URL to `https://<that address>/kite/callback`.
+4. Add `CALLBACK_PORT=8080` to `.env` and restart the service.
+5. Send `/login`, open the link with Tailscale connected.
+
 ## Not built yet
 Strategy, backtester, live orders, broker-side stop-loss, position reconciliation,
 dashboard, holiday calendar (stale-price check blocks entries meanwhile).
