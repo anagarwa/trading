@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
     git pull --ff-only
     sudo systemctl restart trading trading-dashboard
     sleep 5
-    git log --oneline | head -1
+    git log -1 --oneline
     failed=0
     for s in trading trading-dashboard; do
         state=$(systemctl is-active "$s" || true)
