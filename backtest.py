@@ -3,7 +3,6 @@
 import math, os, sqlite3, sys, time
 from datetime import date, datetime, timedelta, time as dtime
 import requests
-from kiteconnect import KiteConnect
 import journal, strategy
 
 CAPITAL, LOT, STOP, TARGET, CHARGES, SLIP, MIN_PREMIUM = 10_000, 65, .20, .30, 60, .01, 40
@@ -105,6 +104,7 @@ def analyse(days, vix, end):
     return "\n".join(lines)
 
 def main():
+    from kiteconnect import KiteConnect
     global CAPITAL
     for arg in sys.argv[1:]:
         if arg.startswith("--capital="): CAPITAL = int(arg.split("=")[1])

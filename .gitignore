@@ -4,3 +4,4 @@ venv/
 __pycache__/
 trades.db-*
 venv-breeze/
+history.db
