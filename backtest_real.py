@@ -59,7 +59,7 @@ def fetch(start, end, **what):
             raise SystemExit(f"Breeze stopped: {res.get('Error')}. Progress is saved; run again later.")
         rows = [[r["datetime"], float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"])]
                 for r in res.get("Success") or []]
-        if end < date.today():
+        if rows and end < date.today():           # never cache an empty reply
             with store: store.execute("INSERT OR REPLACE INTO cache VALUES(?,?)", (key, json.dumps(rows)))
         if calls % 25 == 0: print(f"  {calls} requests...", flush=True)
     bars = [dict(date=datetime.fromisoformat(t), open=o, high=h, low=l, close=c) for t, o, h, l, c in rows]
