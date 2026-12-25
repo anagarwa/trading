@@ -1,5 +1,5 @@
 """F&O starter: PAPER TRADING ONLY. There is no code here that places a real order."""
-import json, os, re, secrets, shlex, sqlite3, subprocess, sys, time, traceback
+import json, os, re, secrets, shlex, subprocess, sys, time, traceback
 from datetime import datetime, time as dtime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, quote as urlquote, urlparse
@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import requests
 from kiteconnect import KiteConnect
 from kiteconnect.exceptions import TokenException
-import strategy
+import journal, strategy
 
 IST = ZoneInfo("Asia/Kolkata")
 E = os.environ
@@ -20,8 +20,7 @@ STOP_PCT, TARGET_PCT, CHARGES = 0.20, 0.30, 60      # CHARGES: rough round trip,
 MIN_PREMIUM = 40                                    # skip far out-of-the-money options
 OPEN, LAST_ENTRY, SQUARE_OFF = dtime(9, 20), dtime(14, 45), dtime(15, 10)
 
-db = sqlite3.connect("trades.db")
-db.row_factory = sqlite3.Row
+db = journal.connect()
 db.executescript("""
 CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY, day TEXT, symbol TEXT, qty INT,
   entry REAL, stop REAL, target REAL, exit REAL, pnl REAL, status TEXT, reason TEXT);
@@ -38,11 +37,14 @@ def put(k, v):
 def now(): return datetime.now(IST)
 def today(): return now().date().isoformat()
 
-def say(text):
+def log(kind, message): journal.log(db, kind, message)
+
+def say(text, record=True):
+    if record: log("message", text)
     try:
         requests.post(f"{TG}/sendMessage", json={"chat_id": CHAT, "text": text[:4000]}, timeout=10)
     except requests.RequestException:
-        print("telegram send failed")
+        log("error", "Telegram send failed")
 
 def position(): return db.execute("SELECT * FROM trades WHERE status='OPEN'").fetchone()
 def total_pnl(): return db.execute("SELECT COALESCE(SUM(pnl),0) s FROM trades").fetchone()["s"]
@@ -83,8 +85,10 @@ def judge(proposal):
                              timeout=60, cwd="/tmp", check=True).stdout
         text = json.loads(out)["result"]
         ans = json.loads(re.search(r"\{.*\}", text, re.S).group())
+        log("judge", f"input {json.dumps(proposal)} | answer {json.dumps(ans)}")
         return ans["decision"] == "approve", str(ans.get("reason", ""))[:300]
     except Exception as ex:
+        log("error", f"Judge failed: {type(ex).__name__}: {ex}")
         return False, f"judge unavailable: {type(ex).__name__}"
 
 def place(row, context):
@@ -141,8 +145,13 @@ def scan():
     start = t.replace(hour=9, minute=15, second=0, microsecond=0, tzinfo=None)
     bars = [b for b in kite.historical_data(strategy.INDEX_TOKEN, start, t.replace(tzinfo=None), "5minute")
             if b["date"].date() == t.date() and b["date"] + strategy.BAR <= t]
+    journal.save_candles(db, bars)
     hit = strategy.first_breakout(bars)
-    if not hit: return
+    if not hit:
+        opening = [b for b in bars if b["date"].time() < strategy.RANGE_END]
+        if opening:
+            log("scan", f"NIFTY {bars[-1]['close']}, range {min(b['low'] for b in opening)}-{max(b['high'] for b in opening)}: no breakout")
+        return
     bar, side, high, low = hit
     put("signal_day", today())
     if t - (bar["date"] + strategy.BAR) > strategy.BAR:
@@ -161,6 +170,10 @@ def daily_messages():
         say("Good morning. Please log in using your bookmark.")
     if t.time() >= dtime(15, 20) and get("summary") != today():
         put("summary", today())
+        if logged_in():                       # keep the full day of candles
+            start = t.replace(hour=9, minute=15, second=0, microsecond=0, tzinfo=None)
+            try: journal.save_candles(db, kite.historical_data(strategy.INDEX_TOKEN, start, t.replace(tzinfo=None), "5minute"))
+            except Exception as ex: log("error", f"Could not save candles: {type(ex).__name__}")
         rows = db.execute("SELECT * FROM trades WHERE day=?", (today(),)).fetchall()
         day = sum(r["pnl"] or 0 for r in rows)
         say(f"Day end: {len(rows)} paper trade(s), P&L {day:.0f}, total {total_pnl():.0f}")
@@ -178,6 +191,11 @@ def monitor():
     p = position()
     if not p or not logged_in(): return
     price = quote(p["symbol"])
+    put("mark", price)
+    slot = f"{today()} {now().hour}:{now().minute // 5}"
+    if get("marked") != slot:
+        put("marked", slot)
+        log("position", f"{p['symbol']} at {price} (stop {p['stop']:.2f}, target {p['target']:.2f})")
     if price <= p["stop"]: close(p, price, "stop")
     elif price >= p["target"]: close(p, price, "target")
     elif now().time() >= SQUARE_OFF or p["day"] != today(): close(p, price, "square off")
@@ -226,8 +244,9 @@ def start_callback():
 
 def command(text):
     cmd, _, arg = text.strip().partition(" ")
+    log("command", cmd[:30])
     if cmd == "/login":
-        if not arg: return say(login_link())
+        if not arg: return say(login_link(), record=False)     # holds the login secret
         finish_login(arg.strip())
     elif cmd == "/status":
         say(f"PAPER | logged in: {logged_in()} | paused: {bool(get('paused'))} | halted: {bool(get('halted'))}")
@@ -258,7 +277,7 @@ def command(text):
 def main():
     if logged_in(): kite.set_access_token(get("token"))
     say("Bot started (paper mode)")
-    offset, last_error = int(get("offset", 0)), 0
+    offset, last_error, logged, logged_at = int(get("offset", 0)), 0, "", 0
     callback = start_callback()
     while True:
         try:
@@ -273,12 +292,17 @@ def main():
             daily_messages()
             monitor()
             scan()
+            put("alive", now().isoformat())
             if E.get("HEARTBEAT_URL"): requests.get(E["HEARTBEAT_URL"], timeout=5)
         except TokenException:
             put("token_day", "")
             say("Kite session expired. Please log in again.")
         except Exception as ex:
             traceback.print_exc()
+            detail = f"{type(ex).__name__}: {ex}"
+            if detail != logged or time.time() - logged_at > 300:
+                log("error", detail)
+                logged, logged_at = detail, time.time()
             if time.time() - last_error > 300:       # do not flood the phone
                 say(f"Error: {type(ex).__name__}: {ex}" if not isinstance(ex, requests.RequestException) else "Network error")
                 last_error = time.time()

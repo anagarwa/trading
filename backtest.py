@@ -4,7 +4,7 @@ import math, os, sqlite3, sys, time
 from datetime import date, datetime, timedelta, time as dtime
 import requests
 from kiteconnect import KiteConnect
-import strategy
+import journal, strategy
 
 CAPITAL, LOT, STOP, TARGET, CHARGES, SLIP, MIN_PREMIUM = 10_000, 65, .20, .30, 60, .01, 40
 
@@ -93,6 +93,7 @@ def main():
                       report("Last 40%", [p for _, p in results[cut:]]),
                       f"3000 loss stop would have hit: {halt}"])
     print(text)
+    journal.log(journal.connect(), "backtest", text)
     if "--notify" in sys.argv:
         requests.post(f"https://api.telegram.org/bot{env['TELEGRAM_TOKEN']}/sendMessage",
                       json={"chat_id": env["TELEGRAM_CHAT_ID"], "text": text}, timeout=10)

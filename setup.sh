@@ -49,6 +49,8 @@ done
 setval CALLBACK_PORT 8080
 grep -q '^JUDGE_CMD=' .env || setval JUDGE_CMD "\"sudo -n -H -u judge $CLAUDE --model sonnet\""
 
+grep -q '^DASHBOARD_PASSWORD=.' .env || setval DASHBOARD_PASSWORD "$(python3 -c 'import secrets;print(secrets.token_urlsafe(18))')"
+
 step "Web callback (nginx + HTTPS)"
 IP=$(curl -4 -fsS https://ifconfig.me)
 HOST="${1:-${IP//./-}.sslip.io}"
@@ -69,6 +71,7 @@ server {
 }
 NGINX
 fi
+grep -q 'location /dashboard' "$CONF" || sudo sed -i '/location = \/kite\/callback {/i \    location /dashboard {\n        proxy_pass http://127.0.0.1:8081;\n    }\n' "$CONF"
 sudo nginx -t
 sudo systemctl enable --now nginx
 sudo systemctl reload nginx
@@ -78,7 +81,10 @@ fi
 
 step "Service"
 sed "s|__USER__|$USER|g; s|__DIR__|$DIR|g" trading.service | sudo tee /etc/systemd/system/trading.service >/dev/null
+sed -e "s|F&O paper bot|Trading dashboard|" -e "s|bot.py|dashboard.py|" -e "s|__USER__|$USER|g; s|__DIR__|$DIR|g" trading.service | sudo tee /etc/systemd/system/trading-dashboard.service >/dev/null
 sudo systemctl daemon-reload
+sudo systemctl enable trading-dashboard
+sudo systemctl restart trading-dashboard
 sudo systemctl enable trading
 sudo systemctl restart trading
 
@@ -87,6 +93,7 @@ sleep 5
 echo "Service: $(systemctl is-active trading || true)"
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$HOST/kite/callback" || true)
 echo "Callback: HTTP $code (400 is correct here)"
+echo "Dashboard: https://$HOST/dashboard  (user: admin; password: grep DASHBOARD_PASSWORD $DIR/.env)"
 cat <<DONE
 
 Left to do by hand:
