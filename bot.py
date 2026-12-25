@@ -305,6 +305,7 @@ def main():
     while True:
         try:
             offset = poll_telegram(offset)
+            if callback: callback.handle_request()
             daily_messages()
             monitor()
             scan()
