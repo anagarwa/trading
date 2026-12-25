@@ -1,11 +1,13 @@
 """F&O starter: PAPER TRADING ONLY. There is no code here that places a real order."""
-import json, os, re, secrets, shlex, sqlite3, subprocess, time, traceback
-from datetime import datetime, time as dtime
+import json, os, re, secrets, shlex, sqlite3, subprocess, sys, time, traceback
+from datetime import datetime, time as dtime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, quote as urlquote, urlparse
 from zoneinfo import ZoneInfo
 import requests
 from kiteconnect import KiteConnect
+from kiteconnect.exceptions import TokenException
+import strategy
 
 IST = ZoneInfo("Asia/Kolkata")
 E = os.environ
@@ -15,6 +17,7 @@ kite = KiteConnect(api_key=E["KITE_API_KEY"])
 
 CAPITAL, MAX_TOTAL_LOSS, MAX_TRADES_DAY = 10_000, 3_000, 1
 STOP_PCT, TARGET_PCT, CHARGES = 0.20, 0.30, 60      # CHARGES: rough round trip, INR
+MIN_PREMIUM = 40                                    # skip far out-of-the-money options
 OPEN, LAST_ENTRY, SQUARE_OFF = dtime(9, 20), dtime(14, 45), dtime(15, 10)
 
 db = sqlite3.connect("trades.db")
@@ -43,7 +46,9 @@ def say(text):
 
 def position(): return db.execute("SELECT * FROM trades WHERE status='OPEN'").fetchone()
 def total_pnl(): return db.execute("SELECT COALESCE(SUM(pnl),0) s FROM trades").fetchone()["s"]
-def logged_in(): return get("token_day") == today()
+# Kite tokens expire around 6 AM, so a "session day" starts then
+def session_day(): return (now() - timedelta(hours=6)).date().isoformat()
+def logged_in(): return get("token_day") == session_day()
 
 def quote(symbol):
     key = f"NFO:{symbol}"
@@ -82,28 +87,83 @@ def judge(proposal):
     except Exception as ex:
         return False, f"judge unavailable: {type(ex).__name__}"
 
-def enter(symbol):
-    """Manual test signal. A real strategy would call this later."""
-    if not logged_in(): return say("Not logged in. Send /login")
-    row = next((i for i in kite.instruments("NFO") if i["tradingsymbol"] == symbol), None)
-    if not row or row["name"] != "NIFTY" or row["instrument_type"] not in ("CE", "PE"):
-        return say("Use a NIFTY option symbol exactly as shown in Kite")
-    qty, price = row["lot_size"], quote(symbol)
+def place(row, context):
+    """Risk check, judge, then paper fill."""
+    symbol, qty = row["tradingsymbol"], row["lot_size"]
+    price = quote(symbol)
     why = risk_check(price, qty)
-    if why: return say(f"Risk engine rejected: {why}")
+    if why: return say(f"Risk engine rejected {symbol}: {why}")
     ok, reason = judge({"symbol": symbol, "price": price, "qty": qty, "expiry": str(row["expiry"]),
-                        "time": now().isoformat(), "stop_pct": STOP_PCT, "target_pct": TARGET_PCT,
-                        "source": "manual plumbing test"})
-    say(f"Judge {'APPROVED' if ok else 'REJECTED'}: {reason}")
+                        "time": now().isoformat(), "stop_pct": STOP_PCT, "target_pct": TARGET_PCT, **context})
+    say(f"Judge {'APPROVED' if ok else 'REJECTED'} {symbol}: {reason}")
     fill = quote(symbol) if ok else None
-    status = "OPEN" if ok else "REJECTED"
     if ok and (abs(fill / price - 1) > 0.02 or risk_check(fill, qty)):
         return say("Price or limits changed while judging. No trade.")
     with db:
         db.execute("INSERT INTO trades(day,symbol,qty,entry,stop,target,status,reason) VALUES(?,?,?,?,?,?,?,?)",
                    (today() if ok else "rejected", symbol, qty, fill or price,
-                    (fill or price) * (1 - STOP_PCT), (fill or price) * (1 + TARGET_PCT), status, reason))
+                    (fill or price) * (1 - STOP_PCT), (fill or price) * (1 + TARGET_PCT),
+                    "OPEN" if ok else "REJECTED", reason))
     if ok: say(f"PAPER BUY {qty} {symbol} @ {fill}")
+
+def enter(symbol):
+    """Manual plumbing test."""
+    if not logged_in(): return say("Not logged in. Send /login")
+    row = next((i for i in kite.instruments("NFO") if i["tradingsymbol"] == symbol), None)
+    if not row or row["name"] != "NIFTY" or row["instrument_type"] not in ("CE", "PE"):
+        return say("Use a NIFTY option symbol exactly as shown in Kite")
+    place(row, {"source": "manual plumbing test"})
+
+def pick_option(side, spot):
+    """Nearest-to-money NIFTY option (next expiry after today) that fits capital and loss limits."""
+    rows = [i for i in kite.instruments("NFO") if i["name"] == "NIFTY"
+            and i["instrument_type"] == side and i["expiry"] > now().date()]
+    if not rows: return None
+    expiry = min(i["expiry"] for i in rows)
+    otm = 1 if side == "CE" else -1
+    rows = sorted((i for i in rows if i["expiry"] == expiry and (i["strike"] - spot) * otm >= -50),
+                  key=lambda i: abs(i["strike"] - spot))[:15]
+    quotes = kite.quote([f"NFO:{i['tradingsymbol']}" for i in rows])
+    for i in rows:
+        price = quotes.get(f"NFO:{i['tradingsymbol']}", {}).get("last_price", 0)
+        if price >= MIN_PREMIUM and not risk_check(price, i["lot_size"]):
+            return i
+    return None
+
+def scan():
+    """Run the strategy once per completed 5-minute candle; one signal per day."""
+    t = now()
+    if not logged_in() or get("signal_day") == today() or get("paused") or get("halted"): return
+    if t.weekday() > 4 or not strategy.RANGE_END < t.time() <= dtime(14, 50) or position(): return
+    slot = f"{today()} {t.hour}:{t.minute // 5}"
+    if get("scanned") == slot or t.second < 5: return
+    put("scanned", slot)
+    start = t.replace(hour=9, minute=15, second=0, microsecond=0, tzinfo=None)
+    bars = [b for b in kite.historical_data(strategy.INDEX_TOKEN, start, t.replace(tzinfo=None), "5minute")
+            if b["date"].date() == t.date() and b["date"] + strategy.BAR <= t]
+    hit = strategy.first_breakout(bars)
+    if not hit: return
+    bar, side, high, low = hit
+    put("signal_day", today())
+    if t - (bar["date"] + strategy.BAR) > strategy.BAR:
+        return say("Breakout happened before I was watching. No trade today.")
+    say(f"Signal: {side}. NIFTY closed {bar['close']} outside {low}-{high}")
+    row = pick_option(side, bar["close"])
+    if not row: return say("No option fits the capital and risk limits. No trade today.")
+    place(row, {"source": "opening range breakout", "direction": side, "nifty_close": bar["close"],
+                "range_high": high, "range_low": low})
+
+def daily_messages():
+    t = now()
+    if t.weekday() > 4: return
+    if t.time() >= dtime(8, 45) and t.time() < LAST_ENTRY and not logged_in() and get("reminded") != today():
+        put("reminded", today())
+        say("Good morning. Please log in using your bookmark.")
+    if t.time() >= dtime(15, 20) and get("summary") != today():
+        put("summary", today())
+        rows = db.execute("SELECT * FROM trades WHERE day=?", (today(),)).fetchall()
+        day = sum(r["pnl"] or 0 for r in rows)
+        say(f"Day end: {len(rows)} paper trade(s), P&L {day:.0f}, total {total_pnl():.0f}")
 
 def close(p, price, why):
     pnl = (price - p["entry"]) * p["qty"] - CHARGES
@@ -125,7 +185,7 @@ def monitor():
 def finish_login(request_token):
     s = kite.generate_session(request_token, api_secret=E["KITE_API_SECRET"])
     kite.set_access_token(s["access_token"])
-    put("token", s["access_token"]); put("token_day", today())
+    put("token", s["access_token"]); put("token_day", session_day())
     say("Ready (paper mode)")
 
 def login_link():
@@ -180,6 +240,10 @@ def command(text):
         rows = db.execute("SELECT * FROM trades ORDER BY id DESC LIMIT 10").fetchall()
         say("\n".join(f"{r['day']} {r['symbol']} {r['status']} pnl={r['pnl']} {r['reason']}" for r in rows) or "No trades")
     elif cmd == "/test": enter(arg.strip().upper())
+    elif cmd == "/backtest":
+        if not logged_in(): return say("Log in first")
+        subprocess.Popen([sys.executable, "backtest.py", "--notify"])
+        say("Backtest started. The result will follow.")
     elif cmd == "/pause": put("paused", 1); say("Paused: no new entries")
     elif cmd == "/resume":
         with db: db.execute("DELETE FROM state WHERE k='paused'")
@@ -189,7 +253,7 @@ def command(text):
         p = position()
         if p: close(p, quote(p["symbol"]), "kill")
         say("Killed: paused, paper position closed")
-    else: say("/login /status /position /pnl /trades /test SYMBOL /pause /resume /kill")
+    else: say("/login /status /position /pnl /trades /test SYMBOL /backtest /pause /resume /kill")
 
 def main():
     if logged_in(): kite.set_access_token(get("token"))
@@ -206,8 +270,13 @@ def main():
                 if m.get("chat", {}).get("id") == CHAT and m.get("text"):
                     command(m["text"])
             if callback: callback.handle_request()
+            daily_messages()
             monitor()
+            scan()
             if E.get("HEARTBEAT_URL"): requests.get(E["HEARTBEAT_URL"], timeout=5)
+        except TokenException:
+            put("token_day", "")
+            say("Kite session expired. Please log in again.")
         except Exception as ex:
             traceback.print_exc()
             if time.time() - last_error > 300:       # do not flood the phone

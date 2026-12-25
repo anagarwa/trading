@@ -1,3 +1,4 @@
 .env
 trades.db
 venv/
+__pycache__/

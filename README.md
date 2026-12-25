@@ -32,5 +32,8 @@ Run these on the VM as your normal user, from this folder (~/trading).
 5. Send `/login`, open the link with Tailscale connected.
 
 ## Not built yet
-Strategy, backtester, live orders, broker-side stop-loss, position reconciliation,
+Live orders, broker-side stop-loss, position reconciliation,
 dashboard, holiday calendar (stale-price check blocks entries meanwhile).
+
+## Automatic mode
+After the daily login the bot scans for a NIFTY opening-range breakout and paper trades it. `/backtest` sends an estimate.
