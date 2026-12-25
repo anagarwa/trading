@@ -1,5 +1,9 @@
 # F&O starter (paper only)
 
+Quick setup on the VM: `cd ~/trading && git pull && bash setup.sh`
+
+The manual steps below are for reference.
+
 Run these on the VM as your normal user, from this folder (~/trading).
 
 1. Packages and environment
