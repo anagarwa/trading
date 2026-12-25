@@ -279,6 +279,24 @@ def command(text):
         say("Killed: paused, paper position closed")
     else: say("/login /status /position /pnl /trades /test SYMBOL /backtest /pause /resume /kill")
 
+def poll_telegram(offset):
+    """A Telegram outage must never stop position monitoring or scanning."""
+    try:
+        r = requests.get(f"{TG}/getUpdates", params={"offset": offset, "timeout": 5}, timeout=15).json()
+    except (requests.RequestException, ValueError) as ex:
+        if time.time() - float(get("tg_down", 0)) > 300:
+            put("tg_down", time.time())
+            log("error", f"Telegram unreachable ({type(ex).__name__}); trading loop continues")
+        time.sleep(2)
+        return offset
+    for u in r.get("result", []):
+        offset = u["update_id"] + 1
+        put("offset", offset)
+        m = u.get("message", {})
+        if m.get("chat", {}).get("id") == CHAT and m.get("text"):
+            command(m["text"])
+    return offset
+
 def main():
     if logged_in(): kite.set_access_token(get("token"))
     say("Bot started (paper mode)")
@@ -286,14 +304,7 @@ def main():
     callback = start_callback()
     while True:
         try:
-            r = requests.get(f"{TG}/getUpdates", params={"offset": offset, "timeout": 5}, timeout=15).json()
-            for u in r.get("result", []):
-                offset = u["update_id"] + 1
-                put("offset", offset)
-                m = u.get("message", {})
-                if m.get("chat", {}).get("id") == CHAT and m.get("text"):
-                    command(m["text"])
-            if callback: callback.handle_request()
+            offset = poll_telegram(offset)
             daily_messages()
             monitor()
             scan()
