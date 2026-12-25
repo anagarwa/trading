@@ -125,15 +125,17 @@ def monitor():
 def finish_login(request_token):
     s = kite.generate_session(request_token, api_secret=E["KITE_API_SECRET"])
     kite.set_access_token(s["access_token"])
-    put("token", s["access_token"]); put("token_day", today()); put("nonce", "")
+    put("token", s["access_token"]); put("token_day", today())
     say("Ready (paper mode)")
 
 def login_link():
     if not E.get("CALLBACK_PORT"):
         return f"Log in, then send /login <request_token from the address bar>\n{kite.login_url()}"
-    nonce = secrets.token_urlsafe(16)          # ties the redirect to this /login
-    put("nonce", nonce)
-    return f"Tailscale on, then log in:\n{kite.login_url()}&redirect_params={urlquote('state=' + nonce)}"
+    key = get("login_key")                     # fixed, so the link can be bookmarked
+    if not key:
+        key = secrets.token_urlsafe(24)
+        put("login_key", key)
+    return f"Bookmark this and keep it private:\n{kite.login_url()}&redirect_params={urlquote('state=' + key)}"
 
 class Callback(BaseHTTPRequestHandler):
     timeout = 5
@@ -141,8 +143,8 @@ class Callback(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         code, msg = 400, "Login link not valid. Send /login again."
-        nonce = get("nonce")
-        if url.path == "/kite/callback" and nonce and q.get("state") == nonce and q.get("request_token"):
+        key = get("login_key")
+        if url.path == "/kite/callback" and key and secrets.compare_digest(q.get("state", "").encode(), key.encode()) and q.get("request_token"):
             try:
                 finish_login(q["request_token"])
                 code, msg = 200, "Logged in. You can close this page."
