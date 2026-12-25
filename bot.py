@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import requests
 from kiteconnect import KiteConnect
 from kiteconnect.exceptions import TokenException
-import journal, plans, strategy
+import journal, plans, premarket, strategy
 
 IST = ZoneInfo("Asia/Kolkata")
 E = os.environ
@@ -47,6 +47,8 @@ def logged_in(): return get("token_day") == session_day()
 
 def judge(proposal):
     """LLM veto. Any error, timeout or odd output means reject."""
+    saved = json.loads(get("premarket") or "{}")
+    if saved.get("day") == today(): proposal = dict(proposal, premarket=saved["text"])
     prompt = ("You are a cautious trade reviewer. You may only approve or reject. "
               "Reply with JSON only: {\"decision\":\"approve\"|\"reject\",\"reason\":\"...\"}\n"
               + json.dumps(proposal))
@@ -65,9 +67,17 @@ def judge(proposal):
 
 plans.init(sys.modules[__name__])
 
+def send_premarket():
+    text = premarket.note()
+    put("premarket", json.dumps({"day": today(), "text": text}))
+    say(text)
+
 def daily_messages():
     t = now()
     if t.weekday() > 4: return
+    if dtime(8, 30) <= t.time() < plans.LAST_ENTRY and get("premarket_sent") != today():
+        put("premarket_sent", today())
+        send_premarket()
     if t.time() >= dtime(8, 45) and t.time() < plans.LAST_ENTRY and not logged_in() and get("reminded") != today():
         put("reminded", today())
         say("Good morning. Please log in using your bookmark.")
@@ -142,6 +152,7 @@ def command(text):
         capital = int(arg) if arg.strip().isdigit() else plans.CAPITAL
         subprocess.Popen([sys.executable, "backtest.py", "--notify", f"--capital={capital}"])
         say("Backtest started. The result will follow.")
+    elif cmd == "/premarket": send_premarket()
     elif cmd == "/pause": put("paused", 1); say("Paused: no new entries")
     elif cmd == "/resume":
         with db: db.execute("DELETE FROM state WHERE k='paused'")
@@ -151,7 +162,7 @@ def command(text):
         plans.monitor(force="kill")
         left = len(plans.open_trades())
         say(f"Killed: paused. {left} position(s) could not be priced and remain open." if left else "Killed: paused, all paper positions closed")
-    else: say("/login /status /position /pnl /trades /backtest /pause /resume /kill")
+    else: say("/login /status /position /pnl /trades /backtest /premarket /pause /resume /kill")
 
 def poll_telegram(offset):
     """A Telegram outage must never stop position monitoring or scanning."""
