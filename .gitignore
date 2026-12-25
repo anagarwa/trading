@@ -5,3 +5,4 @@ __pycache__/
 trades.db-*
 venv-breeze/
 history.db
+backtest.log

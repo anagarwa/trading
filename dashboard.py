@@ -1,5 +1,5 @@
 """Read-only dashboard. Runs as its own service; cannot place or change trades."""
-import base64, os, secrets
+import base64, json, os, secrets, time
 from datetime import datetime, timedelta
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,7 +46,14 @@ def page(day):
     trades = db.execute("SELECT symbol,qty,entry,stop,target,exit,pnl,status,reason FROM trades WHERE day=?", (day,)).fetchall()
     events = db.execute("SELECT time,kind,message FROM events WHERE day=? ORDER BY id DESC", (day,)).fetchall()
     bars = db.execute("SELECT * FROM candles WHERE day=? ORDER BY ts", (day,)).fetchall()
+    job = json.loads(state("backtest") or "null")
     db.close()
+    backtest = ""
+    if job:
+        running = not job["text"].startswith(("Finished", "Stopped"))
+        note = job["text"] + (" (no update for 5 minutes; it may have died)" if running and time.time() - job["at"] > 300 else "")
+        bar = f"<progress max={int(job['total'])} value={int(job['done'])}></progress> " if job["total"] else ""
+        backtest = f"<h3>Backtest job</h3><p>{bar}{escape(note)} <span class=m>({int(job['requests'])} requests)</span></p>"
     refresh = "<meta http-equiv=refresh content=30>" if day == today else ""
     links = "".join(f"<tr><td><a href='?day={escape(d[0])}'>{escape(d[0])}</a></td><td>{d[1]}</td><td>{d[2]:.0f}</td></tr>" for d in days)
     return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">{refresh}
@@ -55,7 +62,7 @@ def page(day):
 .c{{display:inline-block;border:1px solid #8886;border-radius:8px;padding:8px 12px;margin:0 6px 6px 0}}
 .c b{{display:block;font-size:16px}}.m{{opacity:.65}}.s{{overflow-x:auto}}svg{{width:100%}}
 table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #8884;padding:5px 8px;text-align:left;vertical-align:top;white-space:pre-wrap}}
-</style><h2>Trading bot</h2>{''.join(f"<div class=c>{escape(k)}<b>{escape(v)}</b></div>" for k, v in cards)}
+</style><h2>Trading bot</h2>{''.join(f"<div class=c>{escape(k)}<b>{escape(v)}</b></div>" for k, v in cards)}{backtest}
 <h3>{escape(day)}</h3>{chart(bars)}
 <h3>Trades and rejections</h3>{table(("Symbol","Qty","Entry","Stop","Target","Exit","P&L","Status","Judge reason"), [tuple(r) for r in trades])
   if trades else "<p class=m>No trades. Rejections appear in the activity log.</p>"}
