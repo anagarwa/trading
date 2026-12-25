@@ -22,10 +22,11 @@ def years_left(ts, expiry):
     end = datetime.combine(expiry, dtime(15, 30), ts.tzinfo)
     return (end - ts).total_seconds() / (365 * 86400)
 
-def simulate(bars, vol):
+def simulate(bars, vol, stop=STOP, target=TARGET, slip=SLIP, charges=CHARGES):
+    """One day's trade as a dict, or None."""
     hit = strategy.first_breakout(bars)
     if not hit: return None
-    bar, side, _, _ = hit
+    bar, side, high, low = hit
     after = [b for b in bars if b["date"] >= bar["date"] + strategy.BAR]
     if not after: return None
     spot, ts = after[0]["open"], after[0]["date"]
@@ -33,30 +34,75 @@ def simulate(bars, vol):
     atm = round(spot / 50) * 50
     for k in range(15):
         strike = atm + k * step
-        entry = price(spot, strike, years_left(ts, expiry), vol, side) * (1 + SLIP)
-        if MIN_PREMIUM <= entry and entry * LOT + CHARGES <= CAPITAL: break
+        raw = price(spot, strike, years_left(ts, expiry), vol, side)
+        entry = raw * (1 + slip)
+        if MIN_PREMIUM <= entry and entry * LOT + charges <= CAPITAL: break
     else:
         return None
     best, worst = ("high", "low") if side == "CE" else ("low", "high")
-    out = None
+    out, why = None, "time"
     for b in after:
         t = years_left(b["date"], expiry)
-        if price(b[worst], strike, t, vol, side) <= entry * (1 - STOP):
-            out = min(entry * (1 - STOP), price(b["open"], strike, t, vol, side)); break
-        if price(b[best], strike, t, vol, side) >= entry * (1 + TARGET):
-            out = entry * (1 + TARGET); break
+        if price(b[worst], strike, t, vol, side) <= entry * (1 - stop):
+            out, why = min(entry * (1 - stop), price(b["open"], strike, t, vol, side)), "stop"; break
+        if price(b[best], strike, t, vol, side) >= entry * (1 + target):
+            out, why = entry * (1 + target), "target"; break
         out = price(b["close"], strike, t, vol, side)
         if (b["date"] + strategy.BAR).time() >= dtime(15, 10): break
-    return (out * (1 - SLIP) - entry) * LOT - CHARGES
+    return {"pnl": (out * (1 - slip) - entry) * LOT - charges, "gross": (out - raw) * LOT,
+            "side": side, "why": why, "at": bar["date"].time(), "width": (high - low) / spot}
 
-def report(name, pnls):
-    if not pnls: return f"{name}: no trades"
+# Variants are fixed in advance. "trend" is +1/-1: last close above/below its 20-day average.
+VARIANTS = {
+    "A current":      (lambda t, trend: True, {}),
+    "B with trend":   (lambda t, trend: (t["side"] == "CE") == (trend > 0), {}),
+    "C before 11:00": (lambda t, trend: t["at"] < dtime(11, 0), {}),
+    "D range>0.3%":   (lambda t, trend: t["width"] > 0.003, {}),
+    "E stop30/tgt60": (lambda t, trend: True, {"stop": .30, "target": .60}),
+    "F trend+early":  (lambda t, trend: (t["side"] == "CE") == (trend > 0) and t["at"] < dtime(11, 0), {}),
+}
+
+def run(days, vix, end, keep, params):
+    closes, out = [], []
+    for day in sorted(days):
+        prior = [v["close"] for v in vix if v["date"].date() < day]
+        if day < end and prior and len(closes) >= 20:
+            trend = 1 if closes[-1] > sum(closes[-20:]) / 20 else -1
+            t = simulate(days[day], prior[-1] / 100, **params)
+            if t and keep(t, trend): out.append((day, t))
+        closes.append(days[day][-1]["close"])
+    return out
+
+def stats(trades):
     total = peak = drop = 0
-    for p in pnls:
-        total += p; peak = max(peak, total); drop = max(drop, peak - total)
-    wins = sum(p > 0 for p in pnls)
-    return (f"{name}: {len(pnls)} trades, win {100*wins/len(pnls):.0f}%, total {total:.0f}, "
-            f"avg {total/len(pnls):.0f}, max drawdown {drop:.0f}")
+    for _, t in trades:
+        total += t["pnl"]; peak = max(peak, total); drop = max(drop, peak - total)
+    return len(trades), total / len(trades) if trades else 0, drop
+
+def analyse(days, vix, end):
+    valid = sorted(days)
+    split = valid[int(len(valid) * 0.6)]          # same date split for every variant
+    base = run(days, vix, end, *VARIANTS["A current"])
+    lines = ["ESTIMATE ONLY (modelled option prices, no judge)", "", "Breakdown of current strategy, avg per trade:"]
+    mean = lambda xs: sum(xs) / len(xs) if xs else 0
+    lines.append(f"before costs {mean([t['gross'] for _, t in base]):.0f}, after {mean([t['pnl'] for _, t in base]):.0f}")
+    low = run(days, vix, end, VARIANTS["A current"][0], {"slip": .0025})
+    lines.append(f"with 0.25% slippage instead of 1%: {mean([t['pnl'] for _, t in low]):.0f}")
+    for field in ("side", "why"):
+        for value in sorted({t[field] for _, t in base}):
+            part = [t["pnl"] for _, t in base if t[field] == value]
+            lines.append(f"{value}: {len(part)} trades, avg {mean(part):.0f}")
+    lines += ["", "Variants: trades / avg / worst fall (first 60% | last 40%)"]
+    passed = []
+    for name, (keep, params) in VARIANTS.items():
+        all_ = run(days, vix, end, keep, params)
+        a = stats([x for x in all_ if x[0] < split]); b = stats([x for x in all_ if x[0] >= split])
+        lines.append(f"{name}: {a[0]}/{a[1]:.0f}/{a[2]:.0f} | {b[0]}/{b[1]:.0f}/{b[2]:.0f}")
+        if a[0] >= 50 and b[0] >= 30 and a[1] > 0 and b[1] > 0 and stats(all_)[2] <= 3000:
+            passed.append(name)
+    lines += ["", "Pass mark: profit in both periods, 50+/30+ trades, worst fall <= 3000.",
+              f"Passed: {', '.join(passed) if passed else 'NONE. Do not go live.'}"]
+    return "\n".join(lines)
 
 def main():
     env = dict(os.environ)
@@ -76,22 +122,7 @@ def main():
     days = {}
     for b in bars: days.setdefault(b["date"].date(), []).append(b)
 
-    results = []
-    for day in sorted(days):
-        prior = [v["close"] for v in vix if v["date"].date() < day]
-        if day < end and prior:
-            pnl = simulate(days[day], prior[-1] / 100)
-            if pnl is not None: results.append((day, pnl))
-    cut = int(len(results) * 0.6)
-    running, halt = 0, "never"
-    for day, p in results:
-        running += p
-        if running <= -3000: halt = str(day); break
-    text = "\n".join(["ESTIMATE ONLY (modelled option prices, no judge)",
-                      report("All", [p for _, p in results]),
-                      report("First 60%", [p for _, p in results[:cut]]),
-                      report("Last 40%", [p for _, p in results[cut:]]),
-                      f"3000 loss stop would have hit: {halt}"])
+    text = analyse(days, vix, end)
     print(text)
     journal.log(journal.connect(), "backtest", text)
     if "--notify" in sys.argv:
