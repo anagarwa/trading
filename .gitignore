@@ -3,3 +3,4 @@ trades.db
 venv/
 __pycache__/
 trades.db-*
+venv-breeze/
